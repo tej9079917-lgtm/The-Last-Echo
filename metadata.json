@@ -1,0 +1,6 @@
+{
+  "name": "The Last Echo",
+  "description": "An atmospheric 3D sci-fi mystery and survival adventure prototype set in 2189. Switch seamlessly between first- and third-person perspectives, wield the Echo device to uncover past memories, solve environmental puzzles, craft survival gear, and escape the underground facility into the Forgotten City.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
