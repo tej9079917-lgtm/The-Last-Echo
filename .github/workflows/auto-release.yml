@@ -1,0 +1,280 @@
+name: Auto Release Android APK & Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (e.g. v1.2.0). Leave empty for automatic version.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Verify Tests, Build & Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Run unit tests, TypeScript check & production build
+        run: |
+          npm test
+          npm run lint
+          npm run build
+
+      - name: Determine release version tag
+        id: version
+        run: |
+          BASE_VER=$(node -p "require('./package.json').version || '1.0.0'")
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          IS_PRE="false"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.release_tag }}" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+            VERSION="${TAG#v}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          else
+            # Auto-version every update pushed to main/master
+            MAJOR_MINOR=$(echo "$BASE_VER" | awk -F. '{print $1"."$2}')
+            VERSION="${MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
+            TAG="v${VERSION}"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG} (version ${VERSION}, commit ${SHORT_SHA})"
+
+  build-android-apk:
+    name: Build Android APK
+    needs: prepare-release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21 (Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies & build web bundle
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npm run build
+
+      - name: Initialize & sync Capacitor Android project
+        run: |
+          npm install --no-save @capacitor/core@^6.1.2 @capacitor/cli@^6.1.2 @capacitor/android@^6.1.2
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Configure landscape immersive gaming, WebGL & versionCode
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if manifest.exists():
+              xml = manifest.read_text()
+              if 'android:hardwareAccelerated="true"' not in xml:
+                  xml = xml.replace('<application', '<application android:hardwareAccelerated="true"', 1)
+              if 'android:screenOrientation=' not in xml:
+                  xml = xml.replace('<activity', '<activity android:screenOrientation="sensorLandscape"', 1)
+              manifest.write_text(xml)
+
+          gradle = Path("android/app/build.gradle")
+          if gradle.exists():
+              txt = gradle.read_text()
+              ver = os.environ["APP_VERSION"]
+              code = os.environ["VERSION_CODE"]
+              txt = re.sub(r'versionCode\s+\d+', f'versionCode {code}', txt, count=1)
+              txt = re.sub(r'versionName\s+"[^"]+"', f'versionName "{ver}"', txt, count=1)
+              gradle.write_text(txt)
+          PY
+
+      - name: Build Android APK
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd android
+          chmod +x gradlew
+          mkdir -p ../release-artifacts
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release-keystore.jks
+            ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="$(pwd)/app/release-keystore.jks" \
+              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            cp app/build/outputs/apk/release/app-release.apk "../release-artifacts/TheLastEcho-${TAG}-Android.apk"
+          else
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "../release-artifacts/TheLastEcho-${TAG}-Android.apk"
+          fi
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release-artifacts/*.apk
+
+  build-windows-exe:
+    name: Build Windows EXE (Setup & Portable)
+    needs: prepare-release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies & build web bundle
+        shell: pwsh
+        run: |
+          if (Test-Path package-lock.json) {
+            npm ci
+          } else {
+            npm install
+          }
+          npm run build
+
+      - name: Install Electron packager & stamp version
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          npm install --save-dev --no-audit --no-fund electron@^33.2.0 electron-builder@^25.1.8
+          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.version=process.env.APP_VERSION; fs.writeFileSync('package.json', JSON.stringify(p, null, 2));"
+
+      - name: Build Windows Setup & Portable EXE
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: |
+          npx electron-builder --win --x64 --config electron-builder.yml --publish never
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          $setup = Get-ChildItem -Path dist-electron -Filter "*-Setup.exe" | Select-Object -First 1
+          $portable = Get-ChildItem -Path dist-electron -Filter "*-Portable.exe" | Select-Object -First 1
+          if ($setup) {
+            Copy-Item $setup.FullName "release-artifacts/TheLastEcho-$($env:TAG)-Windows-Setup.exe"
+          }
+          if ($portable) {
+            Copy-Item $portable.FullName "release-artifacts/TheLastEcho-$($env:TAG)-Windows-Portable.exe"
+          }
+          Get-ChildItem release-artifacts
+
+      - name: Upload Windows EXE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: release-artifacts/*.exe
+
+  publish-release:
+    name: Publish GitHub Release (APK + EXE)
+    needs: [prepare-release, build-android-apk, build-windows-exe]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: release-files
+
+      - name: Download Windows EXE artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-exe
+          path: release-files
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd release-files
+          sha256sum *.apk *.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          name: The Last Echo ${{ needs.prepare-release.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            Automated cross-platform release for **The Last Echo** (`${{ needs.prepare-release.outputs.tag }}`).
+
+            ### Downloads
+            - **Android**: `TheLastEcho-${{ needs.prepare-release.outputs.tag }}-Android.apk` (install directly on Android 9+ devices)
+            - **Windows Installer**: `TheLastEcho-${{ needs.prepare-release.outputs.tag }}-Windows-Setup.exe` (standard installer with Start Menu & Desktop shortcut)
+            - **Windows Portable**: `TheLastEcho-${{ needs.prepare-release.outputs.tag }}-Windows-Portable.exe` (run directly without installing)
+            - **Verification**: `SHA256SUMS.txt`
+
+            ---
+          files: |
+            release-files/*.apk
+            release-files/*.exe
+            release-files/SHA256SUMS.txt
+          draft: false
+          prerelease: ${{ needs.prepare-release.outputs.is_prerelease == 'true' }}

@@ -1,15 +1,19 @@
 {
-  "name": "react-example",
+  "name": "the-last-echo",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "The Last Echo — Open-world 3D sci-fi action-adventure game with Echo memory alteration, tactical AI, physics, and cinematic Photo Mode.",
+  "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist dist-electron server.js",
     "lint": "tsc --noEmit",
-    "android:sync": "npm run build && npx cap sync android"
+    "test": "tsx --test src/game/rules.test.ts src/game/systems/systems.test.ts",
+    "android:sync": "npm run build && npx cap sync android",
+    "windows:exe": "npm run build && npx electron-builder --win --x64 --config electron-builder.yml"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

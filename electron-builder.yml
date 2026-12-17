@@ -1,0 +1,28 @@
+appId: com.thelastecho.game
+productName: The Last Echo
+copyright: Copyright © The Last Echo
+directories:
+  output: dist-electron
+files:
+  - dist/**/*
+  - electron/main.cjs
+  - package.json
+asar: true
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: TheLastEcho-${version}-Windows-${target}.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: The Last Echo
+  artifactName: TheLastEcho-${version}-Windows-Setup.${ext}
+portable:
+  artifactName: TheLastEcho-${version}-Windows-Portable.${ext}
