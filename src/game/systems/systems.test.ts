@@ -35,6 +35,15 @@ import {
 } from './EnemyAI';
 import { solveBotLocomotion, solveHumanLocomotion } from './LocomotionSolver';
 import {
+  PHOTO_FILTER_ORDER,
+  buildCompositeCssFilter,
+  clampPhotoSettings,
+  computeBokehUniforms,
+  createDefaultPhotoSettings,
+  createInitialPhotoCamera,
+  stepPhotoCamera,
+} from './PhotoMode';
+import {
   applyPastMemoryAlteration,
   evaluateStealthStatus,
   getEchoAlterationEntries,
@@ -769,6 +778,71 @@ test('LocomotionSolver drives distinct articulated bot poses for Stalker, Watche
   });
   assert.ok(hollowReach.armAngles[0] > 1.3, 'Hollow extends spectral arms forward on lunge telegraph');
 });
+
+test('PhotoMode supports orbit rotation, free-cam fly tether limits, DoF calibration, and sci-fi filters', () => {
+  const defaults = createDefaultPhotoSettings();
+  assert.equal(defaults.dofEnabled, true);
+  assert.equal(defaults.cameraMode, 'orbit');
+  assert.equal(PHOTO_FILTER_ORDER.length, 6);
+
+  // Clamping enforces safe slider bounds
+  const clamped = clampPhotoSettings(defaults, {
+    focusDistance: 999,
+    aperture: 25,
+    fov: 10,
+    rollDeg: -90,
+    exposure: 4.5,
+  });
+  assert.equal(clamped.focusDistance, 45.0);
+  assert.equal(clamped.aperture, 10.0);
+  assert.equal(clamped.fov, 28);
+  assert.equal(clamped.rollDeg, -35);
+  assert.equal(clamped.exposure, 1.65);
+
+  // Optical bokeh calibration scales aperture and f-stop cleanly
+  const wideOpen = computeBokehUniforms(clampPhotoSettings(defaults, { dofEnabled: true, aperture: 9.5, fov: 50 }));
+  const stoppedDown = computeBokehUniforms(clampPhotoSettings(defaults, { dofEnabled: true, aperture: 0.0, fov: 50 }));
+  assert.equal(wideOpen.enabled, true);
+  assert.ok(wideOpen.aperture > 0.0014);
+  assert.ok(wideOpen.edgeBlurPx > 4.0);
+  assert.equal(stoppedDown.enabled, false);
+  assert.equal(stoppedDown.aperture, 0);
+
+  // Orbit camera rotates smoothly around Subject 07 and zooms within 1.4..16m
+  const cam0 = createInitialPhotoCamera({ x: 0, y: 1.5, z: 5 }, 0, 0);
+  const orbited = stepPhotoCamera(
+    cam0,
+    'orbit',
+    { forward: 0, right: 0, up: 0, yawDelta: Math.PI * 0.5, pitchDelta: 0.2, zoomDelta: -1.2, fast: false },
+    0.016,
+  );
+  assert.ok(Math.abs(orbited.orbitDistance - 3.0) < 0.01);
+  assert.ok(Math.abs(orbited.yaw - (cam0.yaw + Math.PI * 0.5)) < 1e-4);
+
+  // Free-cam flies along view direction and respects 22m tether radius
+  let freeCam = cam0;
+  for (let i = 0; i < 60; i++) {
+    freeCam = stepPhotoCamera(
+      freeCam,
+      'free',
+      { forward: 1, right: 0, up: 0.4, yawDelta: 0, pitchDelta: 0, zoomDelta: 0, fast: true },
+      0.1,
+      22.0,
+    );
+  }
+  const distFromAnchor = Math.hypot(
+    freeCam.x - freeCam.anchorX,
+    freeCam.y - freeCam.anchorY,
+    freeCam.z - freeCam.anchorZ,
+  );
+  assert.ok(distFromAnchor <= 22.05, 'Free-cam should stay within safe tether sphere');
+
+  // Filter CSS composition reflects preset and exposure
+  const cyanFilter = buildCompositeCssFilter(clampPhotoSettings(defaults, { filter: 'echo_cyan', exposure: 1.3 }));
+  assert.match(cyanFilter, /hue-rotate/);
+  assert.match(cyanFilter, /brightness/);
+});
+
 
 
 

@@ -32,6 +32,7 @@ interface GameHudProps {
   onOpenInventory: () => void;
   onOpenJournal: () => void;
   onOpenKeybinds: () => void;
+  onEnterPhotoMode: () => void;
   onToggleMute: () => void;
   onPause: () => void;
   onTriggerInteract: () => void;
@@ -69,6 +70,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onOpenInventory,
   onOpenJournal,
   onOpenKeybinds,
+  onEnterPhotoMode,
   onToggleMute,
   onPause,
   onTriggerInteract,
@@ -546,6 +548,25 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <circle cx="12" cy="12" r="2.5" />
                 </svg>
                 <span className="font-mono-num">{hud.cameraMode === 'third' ? '3P' : '1P'}</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label="Open Cinematic Photo Mode (O)"
+                title="Cinematic Photo Mode [O]"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onEnterPhotoMode();
+                }}
+                className="h-8 sm:h-9 px-2 sm:px-2.5 flex items-center gap-1.5 text-[11px] sm:text-xs font-medium text-[#e09f3e] bg-[#0e1319]/88 hover:bg-[#1a222d] border border-[#e09f3e]/35 cursor-pointer whitespace-nowrap"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <path d="M4 7h4l2-2h4l2 2h4v12H4V7Z" />
+                  <circle cx="12" cy="13" r="3.5" />
+                </svg>
+                <span>Photo</span>
+                <span className="hidden md:inline font-mono-num text-[10px] opacity-80">[O]</span>
               </button>
 
               <button

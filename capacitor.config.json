@@ -1,0 +1,16 @@
+{
+  "appId": "com.thelastecho.game",
+  "appName": "The Last Echo",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "backgroundColor": "#0b0e12",
+  "android": {
+    "backgroundColor": "#0b0e12",
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}

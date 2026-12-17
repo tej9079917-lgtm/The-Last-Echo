@@ -1356,6 +1356,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 interface PauseModalProps {
   hud: HudSnapshot;
   onResume: () => void;
+  onOpenPhotoMode: () => void;
   onSave: () => void;
   onOpenSaveSlots: () => void;
   onOpenJournal: () => void;
@@ -1367,6 +1368,7 @@ interface PauseModalProps {
 export const PauseModal: React.FC<PauseModalProps> = ({
   hud,
   onResume,
+  onOpenPhotoMode,
   onSave,
   onOpenSaveSlots,
   onOpenJournal,
@@ -1408,6 +1410,13 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             className="w-full py-3 text-xs font-semibold uppercase tracking-widest bg-[#e09f3e] text-[#0a0d11] hover:bg-[#ebb157] cursor-pointer"
           >
             Resume
+          </button>
+          <button
+            type="button"
+            onClick={onOpenPhotoMode}
+            className="w-full py-2.5 text-xs font-semibold uppercase tracking-widest bg-[#15202b] text-[#e09f3e] hover:bg-[#1e2d3b] border border-[#e09f3e]/40 cursor-pointer"
+          >
+            Cinematic Photo Mode [O]
           </button>
           <button
             type="button"

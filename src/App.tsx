@@ -13,6 +13,7 @@ import {
   SaveSlotsModal,
   SettingsModal,
 } from './components/GameModals';
+import { PhotoModeOverlay } from './components/PhotoModeOverlay';
 import { TitleOverlay } from './components/TitleOverlay';
 import { TouchControls } from './components/TouchControls';
 import { LastEchoEngine } from './game/engine';
@@ -27,6 +28,11 @@ import {
   createInitialWorldFlags,
   loadKeyBindings,
 } from './game/rules';
+import {
+  buildCompositeCssFilter,
+  createDefaultPhotoSettings,
+  type PhotoModeSettings,
+} from './game/systems/PhotoMode';
 import { getMostRecentSave, listSaveSlots } from './game/systems/SaveManager';
 import type { GameSettings, HudSnapshot, SaveSlotId, SaveSlotSummary } from './game/types';
 
@@ -138,6 +144,7 @@ export default function App() {
   const [saveSlots, setSaveSlots] = useState<SaveSlotSummary[]>(() => listSaveSlots());
   const [hasSave, setHasSave] = useState<boolean>(() => Boolean(getMostRecentSave()));
   const [settings, setSettings] = useState<GameSettings>(() => loadInitialSettings());
+  const [photoSettings, setPhotoSettings] = useState<PhotoModeSettings>(() => createDefaultPhotoSettings());
 
   const activeModalRef = useRef<ActiveModal>(null);
   activeModalRef.current = activeModal;
@@ -214,6 +221,9 @@ export default function App() {
           setActiveModal(next);
           engine.setModalOpen(next !== null);
         },
+        onPhotoSettingsSync: (nextPhoto) => {
+          setPhotoSettings(nextPhoto);
+        },
       },
       settingsRef.current,
     );
@@ -239,6 +249,17 @@ export default function App() {
     [refreshSaveSlots],
   );
 
+  const photoRegionLabel =
+    hud.region === 'facility'
+      ? 'Sector 07 · Research Facility'
+      : hud.region === 'safehouse'
+        ? 'Old Relay Safehouse'
+        : hud.region === 'underground_tunnel'
+          ? 'East Maintenance Tunnel'
+          : hud.region === 'echo_vault'
+            ? 'Echo Core Vault'
+            : 'The Forgotten City';
+
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-[#0b0e12]">
       {/* Isolated WebGL Canvas Mount — never unmounted by HUD re-renders */}
@@ -246,6 +267,11 @@ export default function App() {
         ref={canvasMountRef}
         data-testid="webgl-viewport"
         className="fixed inset-0 w-full h-full"
+        style={
+          hud.phase === 'photo'
+            ? { filter: buildCompositeCssFilter(photoSettings) }
+            : undefined
+        }
       />
 
       {/* TITLE SCREEN */}
@@ -293,6 +319,10 @@ export default function App() {
             onOpenInventory={() => openModal('inventory')}
             onOpenJournal={() => openModal('journal')}
             onOpenKeybinds={() => openSettingsModal('controls')}
+            onEnterPhotoMode={() => {
+              openModal(null);
+              engineRef.current?.enterPhotoMode();
+            }}
             onToggleMute={() =>
               handleSettingsChange({ ...settings, muted: !settings.muted })
             }
@@ -322,6 +352,27 @@ export default function App() {
         </>
       )}
 
+      {/* CINEMATIC PHOTO MODE OVERLAY */}
+      {hud.phase === 'photo' && (
+        <PhotoModeOverlay
+          settings={photoSettings}
+          regionLabel={photoRegionLabel}
+          onUpdateSettings={(patch) => {
+            const next = engineRef.current?.updatePhotoSettings(patch);
+            if (next) setPhotoSettings(next);
+          }}
+          onResetCamera={() => {
+            const next = engineRef.current?.resetPhotoCamera();
+            if (next) setPhotoSettings(next);
+          }}
+          onNudgeCamera={(dyaw, dpitch, dzoom) => {
+            engineRef.current?.nudgePhotoCamera(dyaw, dpitch, dzoom);
+          }}
+          onCapturePhoto={() => engineRef.current?.capturePhotoPng() ?? null}
+          onExit={() => engineRef.current?.exitPhotoMode()}
+        />
+      )}
+
       {/* PAUSE MODAL */}
       {hud.phase === 'paused' &&
         activeModal !== 'settings' &&
@@ -330,6 +381,10 @@ export default function App() {
           <PauseModal
             hud={hud}
             onResume={() => engineRef.current?.resumeGame()}
+            onOpenPhotoMode={() => {
+              openModal(null);
+              engineRef.current?.enterPhotoMode();
+            }}
             onSave={() => handleSave('autosave')}
             onOpenSaveSlots={() => openModal('save_slots')}
             onOpenJournal={() => openModal('journal')}

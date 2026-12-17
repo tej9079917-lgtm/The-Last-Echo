@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { EchoAudioEngine } from './audio';
 import {
   createExplorerModel,
@@ -66,6 +70,17 @@ import {
 import { PhysicsWorld } from './systems/PhysicsWorld';
 import { solveBotLocomotion, solveHumanLocomotion } from './systems/LocomotionSolver';
 import {
+  PHOTO_FILTER_PRESETS,
+  buildCompositeCssFilter,
+  clampPhotoSettings,
+  computeBokehUniforms,
+  createDefaultPhotoSettings,
+  createInitialPhotoCamera,
+  stepPhotoCamera,
+  type PhotoCameraState,
+  type PhotoModeSettings,
+} from './systems/PhotoMode';
+import {
   deleteSaveSlot,
   exportSaveJson,
   getMostRecentSave,
@@ -117,6 +132,7 @@ export interface EngineCallbacks {
   onToggleInventory: () => void;
   onToggleJournal: () => void;
   onToggleMinimalHud: () => void;
+  onPhotoSettingsSync?: (settings: PhotoModeSettings) => void;
 }
 
 const MAX_PARTICLES = 64;
@@ -255,6 +271,22 @@ export class LastEchoEngine {
   private heroRimLight: THREE.PointLight;
   private muzzleFlashTimer = 0;
   private echoShockwaveRing: THREE.Mesh;
+
+  // Cinematic Photo Mode (Free-Cam, Orbit, Optical BokehPass Depth-of-Field, PNG Capture)
+  private photoSettings: PhotoModeSettings = createDefaultPhotoSettings();
+  private photoCam: PhotoCameraState | null = null;
+  private photoComposer: EffectComposer | null = null;
+  private photoBokehPass: BokehPass | null = null;
+  private photoDragging = false;
+  private photoLastX = 0;
+  private photoLastY = 0;
+  private photoPendingYaw = 0;
+  private photoPendingPitch = 0;
+  private photoPendingZoom = 0;
+  private prePhotoFov = 64;
+  private prePhotoExposure = 1.12;
+  private prePhotoPlayerVisible = true;
+  private prePhotoFpVisible = false;
   private echoShockwaveTimer = 0;
 
   // Noise distraction lure
@@ -485,7 +517,14 @@ export class LastEchoEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
-    this.renderer.render(this.scene, this.camera);
+    if (this.photoComposer) {
+      this.photoComposer.setSize(w, h);
+    }
+    if (this.photoBokehPass) {
+      const uniforms = this.photoBokehPass.uniforms as Record<string, THREE.IUniform>;
+      if (uniforms.aspect) uniforms.aspect.value = w / h;
+    }
+    this.renderActiveFrame();
   }
 
   public setModalOpen(open: boolean): void {
@@ -681,6 +720,9 @@ export class LastEchoEngine {
   }
 
   public returnToTitle(): void {
+    if (this.phase === 'photo') {
+      this.restorePrePhotoRenderState();
+    }
     this.phase = 'title';
     this.gameOverReason = null;
     this.modalOpen = false;
@@ -689,6 +731,283 @@ export class LastEchoEngine {
     this.audio.setPaused(false);
     this.syncBodyState();
     this.emitHud();
+  }
+
+  // =========================================================================
+  // CINEMATIC PHOTO MODE (Free-Cam, Orbit, BokehPass DoF, Filters, PNG Export)
+  // =========================================================================
+  private ensurePhotoComposer(): void {
+    if (this.isSoftwareGl || this.photoComposer) return;
+    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const composer = new EffectComposer(this.renderer);
+    composer.setSize(w, h);
+    composer.addPass(new RenderPass(this.scene, this.camera));
+    const bokeh = computeBokehUniforms(this.photoSettings);
+    const bokehPass = new BokehPass(this.scene, this.camera, {
+      focus: bokeh.focus,
+      aperture: bokeh.aperture,
+      maxblur: bokeh.maxblur,
+    });
+    composer.addPass(bokehPass);
+    composer.addPass(new OutputPass());
+    this.photoComposer = composer;
+    this.photoBokehPass = bokehPass;
+  }
+
+  private syncPhotoBokehUniforms(): void {
+    if (!this.photoBokehPass) return;
+    const bokeh = computeBokehUniforms(this.photoSettings);
+    const uniforms = this.photoBokehPass.uniforms as Record<string, THREE.IUniform>;
+    if (uniforms.focus) uniforms.focus.value = bokeh.focus;
+    if (uniforms.aperture) uniforms.aperture.value = bokeh.aperture;
+    if (uniforms.maxblur) uniforms.maxblur.value = bokeh.maxblur;
+  }
+
+  private restorePrePhotoRenderState(): void {
+    this.camera.fov = this.prePhotoFov;
+    this.camera.rotation.z = 0;
+    this.camera.updateProjectionMatrix();
+    this.renderer.toneMappingExposure = this.prePhotoExposure;
+    this.playerRig.root.visible = this.prePhotoPlayerVisible;
+    this.fpRig.root.visible = this.prePhotoFpVisible;
+    this.photoDragging = false;
+    this.photoPendingYaw = 0;
+    this.photoPendingPitch = 0;
+    this.photoPendingZoom = 0;
+  }
+
+  public enterPhotoMode(): void {
+    if (this.phase !== 'playing' && this.phase !== 'paused') return;
+    this.prePhotoFov = this.camera.fov;
+    this.prePhotoExposure = this.renderer.toneMappingExposure;
+    this.prePhotoPlayerVisible = this.playerRig.root.visible;
+    this.prePhotoFpVisible = this.fpRig.root.visible;
+
+    this.phase = 'photo';
+    this.modalOpen = false;
+    this.keysHeld.clear();
+    this.draggingLook = false;
+    this.photoDragging = false;
+    this.exitPointerLock();
+    this.audio.setPaused(true);
+
+    // Ensure Subject 07's 3rd-person character model is visible for cinematic framing
+    this.playerRig.root.visible = true;
+    this.fpRig.root.visible = false;
+
+    const anchorY = this.player.y + (this.player.crouching ? 1.05 : 1.48);
+    this.photoCam = createInitialPhotoCamera(
+      { x: this.player.x, y: anchorY, z: this.player.z },
+      this.player.yaw,
+      this.player.pitch,
+    );
+    this.photoSettings = clampPhotoSettings(this.photoSettings, {
+      focusDistance: Number(this.photoCam.orbitDistance.toFixed(1)),
+    });
+    this.ensurePhotoComposer();
+    this.applyPhotoSettingsToRenderer();
+    this.applyPhotoCameraTransform();
+    this.callbacks.onPhotoSettingsSync?.({ ...this.photoSettings });
+    this.syncBodyState();
+    this.emitHud();
+  }
+
+  public exitPhotoMode(): void {
+    if (this.phase !== 'photo') return;
+    this.restorePrePhotoRenderState();
+    this.phase = 'playing';
+    this.modalOpen = false;
+    this.keysHeld.clear();
+    this.audio.setPaused(false);
+    this.snapGameplayCamera();
+    this.syncBodyState();
+    this.emitHud();
+  }
+
+  public getPhotoSettings(): PhotoModeSettings {
+    return { ...this.photoSettings };
+  }
+
+  public updatePhotoSettings(patch: Partial<PhotoModeSettings>): PhotoModeSettings {
+    this.photoSettings = clampPhotoSettings(this.photoSettings, patch);
+    if (this.phase === 'photo') {
+      this.applyPhotoSettingsToRenderer();
+      this.applyPhotoCameraTransform();
+    }
+    this.callbacks.onPhotoSettingsSync?.({ ...this.photoSettings });
+    return { ...this.photoSettings };
+  }
+
+  public resetPhotoCamera(): PhotoModeSettings {
+    const anchorY = this.player.y + (this.player.crouching ? 1.05 : 1.48);
+    this.photoCam = createInitialPhotoCamera(
+      { x: this.player.x, y: anchorY, z: this.player.z },
+      this.player.yaw,
+      this.player.pitch,
+    );
+    this.photoSettings = clampPhotoSettings(this.photoSettings, {
+      focusDistance: Number(this.photoCam.orbitDistance.toFixed(1)),
+      fov: 54,
+      rollDeg: 0,
+    });
+    if (this.phase === 'photo') {
+      this.applyPhotoSettingsToRenderer();
+      this.applyPhotoCameraTransform();
+    }
+    this.callbacks.onPhotoSettingsSync?.({ ...this.photoSettings });
+    return { ...this.photoSettings };
+  }
+
+  public nudgePhotoCamera(yawDelta: number, pitchDelta: number, zoomDelta = 0): void {
+    if (this.phase !== 'photo') return;
+    this.photoPendingYaw += yawDelta;
+    this.photoPendingPitch += pitchDelta;
+    this.photoPendingZoom += zoomDelta;
+    this.updatePhotoCamera(0);
+  }
+
+  private applyPhotoSettingsToRenderer(): void {
+    this.camera.fov = this.photoSettings.fov;
+    this.camera.updateProjectionMatrix();
+    this.renderer.toneMappingExposure = this.photoSettings.exposure;
+    this.syncPhotoBokehUniforms();
+  }
+
+  private applyPhotoCameraTransform(): void {
+    if (!this.photoCam) return;
+    const cam = this.photoCam;
+    this.camera.position.set(cam.x, cam.y, cam.z);
+
+    if (this.photoSettings.cameraMode === 'orbit') {
+      this._v2.set(cam.anchorX, cam.anchorY, cam.anchorZ);
+    } else {
+      const cosP = Math.cos(cam.pitch);
+      this._v2.set(
+        cam.x - Math.sin(cam.yaw) * cosP * 10,
+        cam.y + Math.sin(cam.pitch) * 10,
+        cam.z - Math.cos(cam.yaw) * cosP * 10,
+      );
+    }
+    this.camera.lookAt(this._v2);
+    if (Math.abs(this.photoSettings.rollDeg) > 0.01) {
+      this.camera.rotateZ(THREE.MathUtils.degToRad(this.photoSettings.rollDeg));
+    }
+  }
+
+  private updatePhotoCamera(dt: number): void {
+    if (!this.photoCam) return;
+    const forward =
+      (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp') ? 1 : 0) -
+      (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown') ? 1 : 0);
+    const right = (this.keysHeld.has('KeyD') ? 1 : 0) - (this.keysHeld.has('KeyA') ? 1 : 0);
+    const up =
+      (this.keysHeld.has('KeyE') || this.keysHeld.has('Space') ? 1 : 0) -
+      (this.keysHeld.has('KeyQ') || this.keysHeld.has('KeyC') ? 1 : 0);
+    const keyYaw =
+      (this.keysHeld.has('ArrowLeft') ? 1.65 * dt : 0) -
+      (this.keysHeld.has('ArrowRight') ? 1.65 * dt : 0);
+    const fast = this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight');
+
+    const yawDelta = this.photoPendingYaw + keyYaw;
+    const pitchDelta = this.photoPendingPitch;
+    const zoomDelta = this.photoPendingZoom;
+    this.photoPendingYaw = 0;
+    this.photoPendingPitch = 0;
+    this.photoPendingZoom = 0;
+
+    this.photoCam = stepPhotoCamera(
+      this.photoCam,
+      this.photoSettings.cameraMode,
+      { forward, right, up, yawDelta, pitchDelta, zoomDelta, fast },
+      dt,
+    );
+    this.applyPhotoCameraTransform();
+  }
+
+  private renderActiveFrame(): void {
+    const useBokeh =
+      this.phase === 'photo' &&
+      !this.isSoftwareGl &&
+      this.photoComposer !== null &&
+      this.photoBokehPass !== null &&
+      computeBokehUniforms(this.photoSettings).enabled;
+
+    if (useBokeh && this.photoComposer) {
+      this.syncPhotoBokehUniforms();
+      this.photoComposer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
+  public capturePhotoPng(): string | null {
+    // Ensure latest camera rotation, zoom, FOV, roll & filter settings are applied before reading pixels
+    if (this.phase === 'photo') {
+      this.updatePhotoCamera(0);
+      this.applyPhotoSettingsToRenderer();
+    }
+    this.renderActiveFrame();
+    const src = this.renderer.domElement;
+    if (!src.width || !src.height) return null;
+
+    const out = document.createElement('canvas');
+    out.width = src.width;
+    out.height = src.height;
+    const ctx = out.getContext('2d');
+    if (!ctx) return null;
+
+    const preset = PHOTO_FILTER_PRESETS[this.photoSettings.filter] ?? PHOTO_FILTER_PRESETS.original;
+    const cssFilter = buildCompositeCssFilter(this.photoSettings);
+    ctx.save();
+    ctx.filter = cssFilter;
+    ctx.drawImage(src, 0, 0, out.width, out.height);
+    ctx.restore();
+
+    // Subtle color-grade atmospheric tint wash
+    if (preset.tintOverlay !== 'rgba(0, 0, 0, 0)') {
+      ctx.fillStyle = preset.tintOverlay;
+      ctx.fillRect(0, 0, out.width, out.height);
+    }
+
+    // Optical radial vignette
+    if (this.photoSettings.vignette > 0.01) {
+      const cx = out.width * 0.5;
+      const cy = out.height * 0.5;
+      const rOuter = Math.hypot(cx, cy);
+      const grad = ctx.createRadialGradient(cx, cy, rOuter * 0.34, cx, cy, rOuter);
+      grad.addColorStop(0, 'rgba(0,0,0,0)');
+      grad.addColorStop(1, preset.vignetteColor.replace(/1\)$/, `${(this.photoSettings.vignette * 0.85).toFixed(2)})`));
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, out.width, out.height);
+    }
+
+    // Subtle procedural film grain on exported still
+    if (this.photoSettings.filmGrain > 0.01) {
+      const grainAlpha = this.photoSettings.filmGrain * 0.22;
+      ctx.fillStyle = `rgba(235, 244, 255, ${grainAlpha.toFixed(3)})`;
+      const step = Math.max(3, Math.round(out.width / 320));
+      for (let y = 0; y < out.height; y += step * 2) {
+        for (let x = 0; x < out.width; x += step * 2) {
+          if (((x * 37 + y * 17) & 7) === 0) {
+            ctx.fillRect(x, y, step, step);
+          }
+        }
+      }
+    }
+
+    // Optional 2.39:1 cinematic scope letterbox bars
+    if (this.photoSettings.letterbox) {
+      const targetH = out.width / 2.39;
+      if (targetH < out.height) {
+        const barH = Math.round((out.height - targetH) * 0.5);
+        ctx.fillStyle = '#05070a';
+        ctx.fillRect(0, 0, out.width, barH);
+        ctx.fillRect(0, out.height - barH, out.width, barH);
+      }
+    }
+
+    return out.toDataURL('image/png');
   }
 
   private resetWorldState(): void {
@@ -2334,6 +2653,43 @@ export class LastEchoEngine {
       return;
     }
 
+    // Photo Mode keyboard controls (Esc / O exits, WASD/Arrows/Q/E move free-cam)
+    if (this.phase === 'photo') {
+      if (code === 'Escape' || code === 'KeyO') {
+        e.preventDefault();
+        this.exitPhotoMode();
+        return;
+      }
+      if (
+        code === 'KeyW' ||
+        code === 'KeyA' ||
+        code === 'KeyS' ||
+        code === 'KeyD' ||
+        code === 'KeyQ' ||
+        code === 'KeyE' ||
+        code === 'KeyC' ||
+        code === 'Space' ||
+        code === 'ShiftLeft' ||
+        code === 'ShiftRight' ||
+        code === 'ArrowUp' ||
+        code === 'ArrowDown' ||
+        code === 'ArrowLeft' ||
+        code === 'ArrowRight'
+      ) {
+        if (code === 'ArrowUp' || code === 'ArrowDown' || code === 'ArrowLeft' || code === 'ArrowRight') {
+          e.preventDefault();
+        }
+        this.keysHeld.add(code);
+      }
+      return;
+    }
+
+    if (code === 'KeyO' && this.phase === 'playing' && !this.modalOpen) {
+      e.preventDefault();
+      this.enterPhotoMode();
+      return;
+    }
+
     if (code === 'Escape' || code === 'KeyP') {
       if (this.modalOpen) return;
       if (this.phase === 'playing') {
@@ -2427,6 +2783,10 @@ export class LastEchoEngine {
   };
 
   private onWheel = (e: WheelEvent): void => {
+    if (this.phase === 'photo') {
+      this.photoPendingZoom += Math.sign(e.deltaY) * 0.55;
+      return;
+    }
     if (this.phase !== 'playing' || this.modalOpen) return;
     if (Math.abs(e.deltaY) > 10) {
       this.cycleWeapon();
@@ -2434,6 +2794,14 @@ export class LastEchoEngine {
   };
 
   private onPointerDown = (e: PointerEvent): void => {
+    if (this.phase === 'photo') {
+      if (e.button === 0 || e.button === 2) {
+        this.photoDragging = true;
+        this.photoLastX = e.clientX;
+        this.photoLastY = e.clientY;
+      }
+      return;
+    }
     if (this.phase !== 'playing' || this.modalOpen) return;
     this.audio.unlock();
 
@@ -2455,6 +2823,16 @@ export class LastEchoEngine {
   };
 
   private onPointerMove = (e: PointerEvent): void => {
+    if (this.phase === 'photo') {
+      if (!this.photoDragging) return;
+      const dx = e.clientX - this.photoLastX;
+      const dy = e.clientY - this.photoLastY;
+      this.photoLastX = e.clientX;
+      this.photoLastY = e.clientY;
+      this.photoPendingYaw -= dx * 0.0065;
+      this.photoPendingPitch -= dy * 0.0052;
+      return;
+    }
     if (this.phase !== 'playing' || this.modalOpen) return;
     if (this.pointerLocked) {
       this.rotateLook(e.movementX * 0.0024, e.movementY * 0.0022);
@@ -2469,11 +2847,12 @@ export class LastEchoEngine {
 
   private onPointerUp = (e: PointerEvent): void => {
     this.draggingLook = false;
+    this.photoDragging = false;
     if (e.button === 2) this.stopBlock();
   };
 
   private onContextMenu = (e: MouseEvent): void => {
-    if (this.phase === 'playing') e.preventDefault();
+    if (this.phase === 'playing' || this.phase === 'photo') e.preventDefault();
   };
 
   private onPointerLockChange = (): void => {
@@ -2567,7 +2946,7 @@ export class LastEchoEngine {
     for (let s = 0; s < steps; s++) {
       this.updateFrame(stepDt);
     }
-    this.renderer.render(this.scene, this.camera);
+    this.renderActiveFrame();
     this.scheduleNextFrame();
   };
 
@@ -2625,6 +3004,12 @@ export class LastEchoEngine {
       this.playerRig.root.position.set(0.55, 0, 7.4);
       this.playerRig.root.rotation.y = 0.15;
       this.updateHumanAnimation(dt, false, false, timeSec);
+      return;
+    }
+
+    // Cinematic Photo Mode: freeze gameplay actors & timers while allowing free-cam/orbit rotation
+    if (this.phase === 'photo') {
+      this.updatePhotoCamera(dt);
       return;
     }
 
@@ -4281,6 +4666,7 @@ export class LastEchoEngine {
     (this.particleMesh.material as THREE.Material).dispose();
     this.tracerLine.geometry.dispose();
     (this.tracerLine.material as THREE.Material).dispose();
+    this.photoComposer?.dispose();
     this.renderer.dispose();
     if (dom.parentElement === this.container) {
       this.container.removeChild(dom);
