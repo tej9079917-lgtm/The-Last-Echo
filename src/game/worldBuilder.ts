@@ -1,22 +1,60 @@
 import * as THREE from 'three';
 import {
   createBroadcastSpireModel,
+  createCompanionMarcusRig,
   createCryoPodModel,
   createEchoGhostModel,
   createEchoPedestalModel,
+  createEchoProjectionRampModel,
   createEchoSkybridgeModel,
   createEnemyModel,
+  createInvestigationClueProp,
   createLadderModel,
   createMarcusCampModel,
   createRelayConsoleModel,
   createRuinedVehicleModel,
+  createSafehouseInteriorModel,
   createStoryLogProp,
   createWeaponCacheModel,
   createZeroPointCoreModel,
+  type EnemyAnimRig,
 } from './models';
-import { STORY_LOGS, groundHeightAt } from './rules';
+import { EVE_INVESTIGATION_CLUES, STORY_LOGS, groundHeightAt } from './rules';
 import type { ProceduralTexturePack } from './textures';
-import type { Aabb2D, EchoMode, EnemyAiState, EnemyKind, ItemId, WeaponId } from './types';
+import type {
+  Aabb2D,
+  EchoMode,
+  EnemyAiState,
+  EnemyKind,
+  InvestigationClueId,
+  ItemId,
+  RegionId,
+  WeaponId,
+} from './types';
+import { SAFE_POINTS } from './systems/MemoryAlterationSystem';
+
+export interface WorldPhysicsPropSpec {
+  id: string;
+  shape: 'box' | 'cylinder';
+  mass: number;
+  x: number;
+  y: number;
+  z: number;
+  hx: number;
+  hy: number;
+  hz: number;
+  mesh: THREE.Object3D;
+}
+
+export interface WorldStreamChunkSpec {
+  id: string;
+  region: RegionId;
+  center: THREE.Vector3;
+  radius: number;
+  root: THREE.Object3D;
+  lights?: THREE.Light[];
+  alwaysVisible?: boolean;
+}
 
 export interface WorldInteractable {
   id: string;
@@ -33,8 +71,14 @@ export interface WorldInteractable {
     | 'weapon_cache'
     | 'story_log'
     | 'memory_bridge_anchor'
+    | 'past_armory_console'
+    | 'past_power_conduit'
+    | 'past_bridge_anchor'
     | 'climb_ladder'
-    | 'vault_core_console';
+    | 'vault_core_console'
+    | 'safehouse_terminal'
+    | 'tunnel_gate_panel'
+    | 'investigation_clue';
   x: number;
   y: number;
   z: number;
@@ -47,6 +91,7 @@ export interface WorldInteractable {
   weaponId?: WeaponId;
   bonusAmmo?: number;
   logId?: string;
+  clueId?: InvestigationClueId;
   climbTopPos?: { x: number; y: number; z: number };
   climbBottomPos?: { x: number; y: number; z: number };
   mesh?: THREE.Object3D;
@@ -60,6 +105,7 @@ export interface WorldEnemy {
   hitFlashMeshes: THREE.Mesh[];
   telegraphMat: THREE.MeshStandardMaterial;
   extraAnimPart: THREE.Object3D;
+  animRig: EnemyAnimRig;
   bossShieldMesh?: THREE.Mesh;
   shielded: boolean;
   shieldTimer: number;
@@ -69,8 +115,15 @@ export interface WorldEnemy {
   z: number;
   homeX: number;
   homeZ: number;
+  lastKnownX: number;
+  lastKnownZ: number;
+  hasLastKnownPos: boolean;
+  searchTimer: number;
   patrolAngle: number;
   yaw: number;
+  prevYaw: number;
+  stridePhase: number;
+  moveSpeed: number;
   hp: number;
   maxHp: number;
   state: EnemyAiState;
@@ -78,11 +131,34 @@ export interface WorldEnemy {
   hitFlashTimer: number;
   koProgress: number;
   flankSign: number;
+  suspicion: number;
+  investigateTargetX: number;
+  investigateTargetZ: number;
+  hasInvestigateTarget: boolean;
+  triggerReason: string;
+  scanPhase: number;
+}
+
+export interface CompanionMarcusState {
+  root: THREE.Group;
+  bodyPivot: THREE.Group;
+  leftLeg: THREE.Mesh;
+  rightLeg: THREE.Mesh;
+  muzzlePoint: THREE.Object3D;
+  x: number;
+  z: number;
+  yaw: number;
+  hp: number;
+  maxHp: number;
+  fireCooldown: number;
 }
 
 export interface BuiltWorld {
   root: THREE.Group;
   colliders: Aabb2D[];
+  coverBoxes: Aabb2D[];
+  physicsPropSpecs: WorldPhysicsPropSpec[];
+  streamChunks: WorldStreamChunkSpec[];
   cameraWallMeshes: THREE.Object3D[];
   interactables: WorldInteractable[];
   enemies: WorldEnemy[];
@@ -90,6 +166,11 @@ export interface BuiltWorld {
   echoPedestalDevice: THREE.Group;
   relayStatusLamp: THREE.Mesh;
   relayLever: THREE.Mesh;
+  armoryBulkheadDoor: THREE.Mesh;
+  armoryBulkheadCollider: Aabb2D;
+  cityGridLamps: THREE.Mesh[];
+  cityGridLight: THREE.PointLight;
+  safePointRings: THREE.Mesh[];
   blastDoorLeft: THREE.Mesh;
   blastDoorRight: THREE.Mesh;
   blastDoorCollider: Aabb2D;
@@ -97,7 +178,14 @@ export interface BuiltWorld {
   vaultGateRight: THREE.Mesh;
   vaultGateCollider: Aabb2D;
   echoSkybridge: THREE.Group;
+  pastBridgeGhost: THREE.Group;
+  echoProjectionRamp: THREE.Group;
   memoryAnchorRing: THREE.Mesh;
+  safehouseStatusLamp: THREE.Mesh;
+  safehouseWarmBulb: THREE.Mesh;
+  safehouseLight: THREE.PointLight;
+  tunnelGateDoor: THREE.Mesh;
+  tunnelGateCollider: Aabb2D;
   zeroPointOuterRing: THREE.Mesh;
   zeroPointInnerRing: THREE.Mesh;
   zeroPointCrystal: THREE.Mesh;
@@ -109,6 +197,7 @@ export interface BuiltWorld {
   marcusFlame: THREE.Mesh;
   marcusLight: THREE.PointLight;
   marcusTorso: THREE.Group;
+  companionMarcus: CompanionMarcusState;
   spireBeacon: THREE.Mesh;
   architectWorldPos: THREE.Vector3;
   labCeilingLight: THREE.PointLight;
@@ -132,9 +221,14 @@ export function buildPrototypeWorld(
   scene.add(root);
 
   const colliders: Aabb2D[] = [];
+  const coverBoxes: Aabb2D[] = [];
+  const physicsPropSpecs: WorldPhysicsPropSpec[] = [];
+  const streamChunks: WorldStreamChunkSpec[] = [];
   const cameraWallMeshes: THREE.Object3D[] = [];
   const interactables: WorldInteractable[] = [];
   const fractureMeshes: THREE.Mesh[] = [];
+  const cityGridLamps: THREE.Mesh[] = [];
+  const safePointRings: THREE.Mesh[] = [];
 
   const addSolidBox = (
     w: number,
@@ -146,21 +240,27 @@ export function buildPrototypeWorld(
     mat: THREE.Material,
     id?: string,
     castShadow = true,
+    parent: THREE.Object3D = root,
+    isCover = true,
   ): THREE.Mesh => {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
     mesh.position.set(x, yBottom + h / 2, z);
     mesh.castShadow = castShadow;
     mesh.receiveShadow = true;
-    root.add(mesh);
+    parent.add(mesh);
     cameraWallMeshes.push(mesh);
-    colliders.push({
+    const box: Aabb2D = {
       id,
       minX: x - w / 2,
       maxX: x + w / 2,
       minZ: z - d / 2,
       maxZ: z + d / 2,
       active: true,
-    });
+    };
+    colliders.push(box);
+    if (isCover && h >= 1.0) {
+      coverBoxes.push(box);
+    }
     return mesh;
   };
 
@@ -169,30 +269,38 @@ export function buildPrototypeWorld(
     color: 0xffffff,
     map: textures.labFloorMap,
     bumpMap: textures.labFloorBump,
-    bumpScale: 0.04,
+    bumpScale: 0.045,
     roughnessMap: textures.labFloorRough,
-    roughness: 0.88,
-    metalness: 0.16,
+    roughness: 0.84,
+    metalness: 0.2,
   });
 
   const labWallMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.labWallMap,
-    roughness: 0.76,
-    metalness: 0.18,
+    bumpMap: textures.labWallBump,
+    bumpScale: 0.055,
+    roughness: 0.68,
+    metalness: 0.26,
   });
 
   const concreteRuinMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.ruinMasonryMap,
-    roughness: 0.9,
-    metalness: 0.08,
+    bumpMap: textures.ruinMasonryBump,
+    bumpScale: 0.08,
+    roughness: 0.86,
+    metalness: 0.1,
   });
 
-  const darkSteelMat = new THREE.MeshStandardMaterial({
+  const darkSteelMat = new THREE.MeshPhysicalMaterial({
     color: 0x262e36,
-    roughness: 0.42,
-    metalness: 0.72,
+    roughness: 0.3,
+    metalness: 0.84,
+    clearcoat: 0.32,
+    clearcoatRoughness: 0.28,
+    bumpMap: textures.armorBump,
+    bumpScale: 0.015,
   });
 
   const ceilingMat = new THREE.MeshStandardMaterial({
@@ -202,18 +310,18 @@ export function buildPrototypeWorld(
   });
 
   const crateMat = new THREE.MeshStandardMaterial({
-    color: 0x5c4c3a,
-    roughness: 0.82,
-    metalness: 0.12,
+    color: 0x62503c,
+    roughness: 0.78,
+    metalness: 0.16,
   });
 
   // =========================================================================
-  // LIGHTING RIG (Warm/Cool temperature contrast, single shadow-casting Sun)
+  // LIGHTING RIG (God of War-style Nordic-Twilight Cool vs Forge-Amber Warmth)
   // =========================================================================
-  const hemiLight = new THREE.HemisphereLight(0x88adc8, 0x2c3430, 0.85);
+  const hemiLight = new THREE.HemisphereLight(0x7ca7cc, 0x242c33, 0.92);
   scene.add(hemiLight);
 
-  const cityKeyLight = new THREE.DirectionalLight(0xffdfb8, 1.55);
+  const cityKeyLight = new THREE.DirectionalLight(0xffcfa0, 1.75);
   cityKeyLight.position.set(34, 52, -26);
   cityKeyLight.target.position.set(0, 2, -56);
   scene.add(cityKeyLight.target);
@@ -721,11 +829,132 @@ export function buildPrototypeWorld(
     requiresEcho: 'memory',
   });
 
-  // Ruined East Transit Arcade & Crumbling Overpass Columns
+  // Ruined East Transit Arcade
   const eastY = groundHeightAt(17.5, -49);
   addSolidBox(8.5, 6.8, 13.0, 18.0, eastY, -49, concreteRuinMat);
-  addSolidBox(7.2, 5.2, 7.6, 17.5, groundHeightAt(17.5, -67), -67, concreteRuinMat);
-  addSolidBox(7.5, 4.6, 7.2, -18.5, groundHeightAt(-18.5, -66), -66, concreteRuinMat);
+
+  // =========================================================================
+  // ENTERABLE OLD RELAY SAFEHOUSE (West Plaza: x = -19.5..-11.5, z = -68.5..-58.5)
+  // =========================================================================
+  const shFloorY = 1.85;
+  const shFloor = new THREE.Mesh(new THREE.BoxGeometry(8.2, 0.16, 10.2), labFloorMat);
+  shFloor.position.set(-15.5, shFloorY - 0.08, -63.5);
+  shFloor.receiveShadow = true;
+  root.add(shFloor);
+  const shRoof = new THREE.Mesh(new THREE.BoxGeometry(8.6, 0.32, 10.6), concreteRuinMat);
+  shRoof.position.set(-15.5, shFloorY + 3.85, -63.5);
+  shRoof.castShadow = true;
+  shRoof.receiveShadow = true;
+  root.add(shRoof);
+
+  // Perimeter walls leaving a 3.0m wide open doorway on the East facade (z = -65.0..-62.0)
+  addSolidBox(0.5, 3.8, 10.0, -19.5, shFloorY, -63.5, concreteRuinMat, 'sh_west');
+  addSolidBox(8.2, 3.8, 0.5, -15.5, shFloorY, -68.5, concreteRuinMat, 'sh_north');
+  addSolidBox(8.2, 3.8, 0.5, -15.5, shFloorY, -58.5, concreteRuinMat, 'sh_south');
+  addSolidBox(0.5, 3.8, 3.5, -11.5, shFloorY, -66.75, concreteRuinMat, 'sh_east_n');
+  addSolidBox(0.5, 3.8, 3.5, -11.5, shFloorY, -60.25, concreteRuinMat, 'sh_east_s');
+
+  // Doorway overhead sign beacon (soft warm amber guide from across the Forgotten City)
+  const shSign = new THREE.Mesh(
+    new THREE.BoxGeometry(0.18, 0.42, 2.4),
+    new THREE.MeshStandardMaterial({
+      color: 0xe09f3e,
+      emissive: 0xe09f3e,
+      emissiveIntensity: 1.25,
+      roughness: 0.25,
+    }),
+  );
+  shSign.position.set(-11.2, shFloorY + 3.2, -63.5);
+  root.add(shSign);
+
+  const safehouseInterior = createSafehouseInteriorModel();
+  safehouseInterior.group.position.set(-15.5, shFloorY, -63.5);
+  root.add(safehouseInterior.group);
+
+  const safehouseLight = new THREE.PointLight(0xffcb80, 5.5, 16, 1.5);
+  safehouseLight.position.set(-15.5, shFloorY + 2.75, -63.5);
+  scene.add(safehouseLight);
+
+  interactables.push({
+    id: 'safehouse_terminal',
+    kind: 'safehouse_terminal',
+    x: -17.4,
+    y: shFloorY + 1.2,
+    z: -63.3,
+    radius: 3.4,
+    label: 'Access Old Relay Safehouse Terminal',
+    sublabel: 'Repair Power · Rest & Autosave · Equipment Stash · Echo Calibration',
+  });
+
+  // =========================================================================
+  // EAST PLAZA UNDERGROUND MAINTENANCE TUNNEL (x = 13.5..24.5, z = -73..-54)
+  // Sealed behind a past-memory bulkhead unlocked via Echo Projection [5] or Resonance [3]
+  // =========================================================================
+  const tunnelRamp = new THREE.Mesh(new THREE.PlaneGeometry(4.4, 4.4), labFloorMat);
+  tunnelRamp.rotation.x = -Math.PI / 2;
+  tunnelRamp.rotation.y = Math.atan2(1.8, 4.0);
+  tunnelRamp.position.set(15.5, 0.9, -63.5);
+  tunnelRamp.receiveShadow = true;
+  root.add(tunnelRamp);
+
+  const tunnelFloor = new THREE.Mesh(new THREE.PlaneGeometry(8.2, 16.0), labFloorMat);
+  tunnelFloor.rotation.x = -Math.PI / 2;
+  tunnelFloor.position.set(20.6, 0.02, -63.5);
+  tunnelFloor.receiveShadow = true;
+  root.add(tunnelFloor);
+
+  const tunnelRoof = new THREE.Mesh(new THREE.BoxGeometry(11.6, 0.45, 17.0), concreteRuinMat);
+  tunnelRoof.position.set(19.0, 4.4, -63.5);
+  tunnelRoof.castShadow = true;
+  root.add(tunnelRoof);
+
+  // Tunnel perimeter walls leaving portal open at x = 13.5, z = -65.5..-61.5
+  addSolidBox(0.6, 4.5, 16.8, 24.6, 0, -63.5, darkSteelMat, 'tun_east');
+  addSolidBox(11.4, 4.5, 0.6, 19.0, 0, -71.8, darkSteelMat, 'tun_north');
+  addSolidBox(11.4, 4.5, 0.6, 19.0, 0, -55.2, darkSteelMat, 'tun_south');
+  addSolidBox(0.6, 4.5, 6.2, 13.4, 0, -68.7, concreteRuinMat, 'tun_west_n');
+  addSolidBox(0.6, 4.5, 6.2, 13.4, 0, -58.3, concreteRuinMat, 'tun_west_s');
+
+  // Armored Maintenance Bulkhead sealing tunnel entry until Echo Projection [5] / Resonance [3]
+  const tunnelGateDoor = new THREE.Mesh(new THREE.BoxGeometry(0.45, 3.6, 4.2), doorMat);
+  tunnelGateDoor.position.set(13.55, 3.55, -63.5);
+  tunnelGateDoor.castShadow = true;
+  root.add(tunnelGateDoor);
+  cameraWallMeshes.push(tunnelGateDoor);
+
+  const tunnelGateCollider: Aabb2D = {
+    id: 'tunnel_gate',
+    minX: 13.0,
+    maxX: 14.1,
+    minZ: -65.7,
+    maxZ: -61.3,
+    active: true,
+  };
+  colliders.push(tunnelGateCollider);
+
+  const tunnelPanelMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(0.28, 0.72, 0.48),
+    new THREE.MeshStandardMaterial({
+      color: 0x1c2530,
+      emissive: 0x2dd4bf,
+      emissiveIntensity: 0.9,
+      roughness: 0.3,
+      metalness: 0.75,
+    }),
+  );
+  tunnelPanelMesh.position.set(13.12, 3.1, -61.2);
+  root.add(tunnelPanelMesh);
+  interactables.push({
+    id: 'tunnel_gate_panel',
+    kind: 'tunnel_gate_panel',
+    x: 12.6,
+    y: 2.9,
+    z: -62.4,
+    radius: 3.4,
+    label: 'Unseal East Maintenance Bulkhead',
+    sublabel: 'Requires Echo Projection [5] or Echo Resonance [3]',
+    requiresEcho: 'projection',
+  });
 
   // Broken Overpass Arch Beams framing the city plaza
   for (const [cx, cz] of [
@@ -798,6 +1027,54 @@ export function buildPrototypeWorld(
   echoSkybridge.position.set(0, 5.4, -48.5);
   echoSkybridge.visible = false;
   root.add(echoSkybridge);
+
+  // Past-Memory Holographic Bridge Ghost (visible in Echo Memory [2] before bridging the gap)
+  const pastBridgeGhost = new THREE.Group();
+  const ghostDeckMat = new THREE.MeshBasicMaterial({
+    color: 0x5eead4,
+    wireframe: true,
+    transparent: true,
+    opacity: 0.45,
+  });
+  const ghostDeck = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.28, 3.8), ghostDeckMat);
+  pastBridgeGhost.add(ghostDeck);
+  const ghostRailMat = new THREE.MeshBasicMaterial({
+    color: 0xf59e0b,
+    transparent: true,
+    opacity: 0.55,
+  });
+  for (const rz of [-1.85, 1.85]) {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.14, 0.12), ghostRailMat);
+    rail.position.set(0, 0.72, rz);
+    pastBridgeGhost.add(rail);
+  }
+  pastBridgeGhost.position.set(0, 5.4, -48.5);
+  pastBridgeGhost.visible = false;
+  root.add(pastBridgeGhost);
+
+  // Physical Past-Memory Bridge Anchor on West Plaza edge so players can bridge the gap directly in Echo Memory [2]
+  const bridgeAnchorConsole = createRelayConsoleModel();
+  const bridgeAnchorY = groundHeightAt(-7.6, -46.8);
+  bridgeAnchorConsole.group.position.set(-7.6, bridgeAnchorY, -46.8);
+  bridgeAnchorConsole.group.rotation.y = Math.PI * 0.35;
+  root.add(bridgeAnchorConsole.group);
+  interactables.push({
+    id: 'past_bridge_anchor',
+    kind: 'past_bridge_anchor',
+    x: -7.6,
+    y: bridgeAnchorY + 1.2,
+    z: -46.8,
+    radius: 3.4,
+    requiresEcho: 'memory',
+    label: 'Alter Past · Reconstruct Collapsed Overpass Bridge',
+    sublabel: 'Memory [2] · Permanently bridges the 5.4m plaza gap into the present world',
+  });
+
+  // Echo Projection [5] Hard-Light Ramp spanning Safehouse plaza (z = -57.5, y = 1.8) -> West Balcony (z = -50.8, y = 5.4)
+  const echoProjectionRamp = createEchoProjectionRampModel();
+  echoProjectionRamp.position.set(-13.5, 3.6, -54.15);
+  echoProjectionRamp.visible = false;
+  root.add(echoProjectionRamp);
 
   // Cause & Effect Playable Memory Alteration Anchor in Forgotten City Plaza
   const anchorY = groundHeightAt(-4.6, -54.2);
@@ -936,25 +1213,68 @@ export function buildPrototypeWorld(
     sublabel: 'Survivor Camp · Branching Dialogue & Intel',
   });
 
-  // City Fracture Rift #2 near West Overpass
+  // Movable Companion Marcus Rig (activated upon recruitment)
+  const companionBuilt = createCompanionMarcusRig(textures.contactShadowMap);
+  companionBuilt.root.position.set(marcusPos.x, marcusY, marcusPos.z);
+  root.add(companionBuilt.root);
+  const companionMarcus: CompanionMarcusState = {
+    ...companionBuilt,
+    x: marcusPos.x,
+    z: marcusPos.z,
+    yaw: Math.PI / 3,
+    hp: 100,
+    maxHp: 100,
+    fireCooldown: 0,
+  };
+
+  // City Fracture Rift #2 near North-West Spire Plaza (outside Safehouse)
   const cityFracture = new THREE.Mesh(fracGeo, fracMat);
-  const cfY = groundHeightAt(-12.5, -63.5);
-  cityFracture.position.set(-12.5, cfY + 1.4, -63.5);
+  const cfY = groundHeightAt(-10.2, -71.5);
+  cityFracture.position.set(-10.2, cfY + 1.4, -71.5);
   cityFracture.visible = false;
   root.add(cityFracture);
   fractureMeshes.push(cityFracture);
   interactables.push({
     id: 'fracture_city',
     kind: 'fracture_rift',
-    x: -12.5,
+    x: -10.2,
     y: cfY + 1.4,
-    z: -63.5,
+    z: -71.5,
     radius: 3.4,
     label: 'Inspect City Reality Fracture',
     sublabel: 'Echo Fracture [4] · Unstable Archive Seam',
     requiresEcho: 'fracture',
     mesh: cityFracture,
   });
+
+  // =========================================================================
+  // EVE'S CENTRAL MYSTERY: 3 DISCOVERABLE INVESTIGATION CLUES (Unlocks Ending IV)
+  // =========================================================================
+  const clueCoords: Array<{ clueId: InvestigationClueId; x: number; y: number; z: number }> = [
+    { clueId: 'clue_hospital_tag', x: -14.6, y: shFloorY, z: -66.6 },
+    { clueId: 'clue_neural_splice', x: 22.0, y: 0.02, z: -67.5 },
+    { clueId: 'clue_future_timestamp', x: -12.2, y: 5.4, z: -48.6 },
+  ];
+  for (const spec of clueCoords) {
+    const def = EVE_INVESTIGATION_CLUES.find((c) => c.id === spec.clueId);
+    if (!def) continue;
+    const prop = createInvestigationClueProp(0xa78bfa);
+    prop.position.set(spec.x, spec.y, spec.z);
+    root.add(prop);
+    interactables.push({
+      id: `evidence_${spec.clueId}`,
+      kind: 'investigation_clue',
+      x: spec.x,
+      y: spec.y + 0.85,
+      z: spec.z,
+      radius: 3.0,
+      label: `Examine ${def.title}`,
+      sublabel: 'Eve Investigation Evidence · Unlocks Ending IV',
+      clueId: spec.clueId,
+      mesh: prop,
+      collected: false,
+    });
+  }
 
   // =========================================================================
   // NATURAL OUTDOOR PERIMETER: INSTANCED TREE GROVES & ROCK OUTCROPS
@@ -1065,6 +1385,9 @@ export function buildPrototypeWorld(
     // High-ground hidden rooftop cache on West Apartment Balcony (y = 5.4m)
     { id: 'pk_rooftop_crystal', itemId: 'energy_crystal', qty: 2, x: -12.2, y: 5.4, z: -41.5, color: 0x5eead4, label: 'Rooftop Resonance Crystal (x2)' },
     { id: 'pk_rooftop_scrap', itemId: 'metal_scrap', qty: 2, x: -12.2, y: 5.4, z: -43.6, color: 0x9aa6b2, label: 'Rooftop Alloy Scrap (x2)' },
+    // Underground Maintenance Tunnel cache (y = 0)
+    { id: 'pk_tunnel_crystal', itemId: 'energy_crystal', qty: 2, x: 20.4, y: 0.02, z: -65.2, color: 0x5eead4, label: 'Tunnel Resonance Crystal (x2)' },
+    { id: 'pk_tunnel_scrap', itemId: 'metal_scrap', qty: 2, x: 19.6, y: 0.02, z: -68.4, color: 0x9aa6b2, label: 'Tunnel Alloy Scrap (x2)' },
   ];
 
   const pickupGeo = new THREE.OctahedronGeometry(0.24, 0);
@@ -1185,20 +1508,21 @@ export function buildPrototypeWorld(
   }
 
   // =========================================================================
-  // 5 DISCOVERABLE STORY / AUDIO LOG TERMINALS (Lab, City & Act 2 Vault)
+  // 6 DISCOVERABLE STORY / AUDIO LOG TERMINALS (Lab, City, Tunnel & Act 2 Vault)
   // =========================================================================
-  const storyLogCoords: Array<{ logId: string; x: number; z: number; rotY: number }> = [
+  const storyLogCoords: Array<{ logId: string; x: number; y?: number; z: number; rotY: number }> = [
     { logId: 'log_01_awakening', x: -8.8, z: 6.2, rotY: Math.PI / 4 },
     { logId: 'log_02_silence', x: 11.2, z: 2.2, rotY: -Math.PI / 3 },
     { logId: 'log_03_marcus', x: -6.8, z: -48.2, rotY: Math.PI / 5 },
     { logId: 'log_04_architect', x: 5.8, z: -72.0, rotY: -Math.PI / 4 },
     { logId: 'log_05_vault', x: -5.8, z: -97.0, rotY: Math.PI / 3 },
+    { logId: 'log_06_tunnel', x: 20.6, y: 0.02, z: -60.5, rotY: -Math.PI / 2 },
   ];
 
   for (const spec of storyLogCoords) {
     const logDef = STORY_LOGS.find((l) => l.id === spec.logId);
     if (!logDef) continue;
-    const ly = groundHeightAt(spec.x, spec.z);
+    const ly = spec.y ?? groundHeightAt(spec.x, spec.z);
     const prop = createStoryLogProp();
     prop.position.set(spec.x, ly, spec.z);
     prop.rotation.y = spec.rotY;
@@ -1222,14 +1546,14 @@ export function buildPrototypeWorld(
   // 3 HOSTILE CREATURES + SPIRE GUARDIAN MINI-BOSS IN THE FORGOTTEN CITY
   // =========================================================================
   const enemySpawns: Array<{ id: string; kind: EnemyKind; x: number; z: number; hp: number }> = [
-    { id: 'enemy_stalker_1', kind: 'stalker', x: 10.5, z: -57.0, hp: 70 },
+    { id: 'enemy_stalker_1', kind: 'stalker', x: 9.2, z: -57.0, hp: 70 },
     { id: 'enemy_watcher_1', kind: 'watcher', x: -6.5, z: -62.0, hp: 55 },
-    { id: 'enemy_hollow_1', kind: 'hollow', x: -12.5, z: -69.5, hp: 60 },
+    { id: 'enemy_hollow_1', kind: 'hollow', x: -8.2, z: -69.5, hp: 60 },
     { id: 'enemy_guardian_1', kind: 'guardian', x: 0, z: -68.8, hp: 220 },
   ];
 
   const enemies: WorldEnemy[] = enemySpawns.map((es, idx) => {
-    const built = createEnemyModel(es.kind, textures.contactShadowMap);
+    const built = createEnemyModel(es.kind, textures.contactShadowMap, textures.armorBump);
     const ey = groundHeightAt(es.x, es.z);
     built.root.position.set(es.x, ey, es.z);
     root.add(built.root);
@@ -1240,6 +1564,7 @@ export function buildPrototypeWorld(
       hitFlashMeshes: built.hitFlashMeshes,
       telegraphMat: built.telegraphMat,
       extraAnimPart: built.extraAnimPart,
+      animRig: built.animRig,
       bossShieldMesh: built.bossShieldMesh,
       shielded: es.kind === 'guardian',
       shieldTimer: 0,
@@ -1249,8 +1574,15 @@ export function buildPrototypeWorld(
       z: es.z,
       homeX: es.x,
       homeZ: es.z,
+      lastKnownX: es.x,
+      lastKnownZ: es.z,
+      hasLastKnownPos: false,
+      searchTimer: 0,
       patrolAngle: idx * 2.1,
       yaw: 0,
+      prevYaw: 0,
+      stridePhase: idx * 1.3,
+      moveSpeed: 0,
       hp: es.hp,
       maxHp: es.hp,
       state: 'patrol',
@@ -1258,6 +1590,12 @@ export function buildPrototypeWorld(
       hitFlashTimer: 0,
       koProgress: 0,
       flankSign: idx % 2 === 0 ? 1 : -1,
+      suspicion: 0,
+      investigateTargetX: es.x,
+      investigateTargetZ: es.z,
+      hasInvestigateTarget: false,
+      triggerReason: 'Patrolling sector',
+      scanPhase: idx * 1.1,
     };
   });
 
@@ -1306,9 +1644,336 @@ export function buildPrototypeWorld(
   rainInst.frustumCulled = false;
   root.add(rainInst);
 
+  // =========================================================================
+  // PAST-STATE MEMORY ALTERATIONS (Permanent Past -> Present Changes)
+  // 1) Sector 07 Armory Bulkhead Door (blocks West Armory alcove until altered in Memory [2])
+  // 2) Forgotten City Power Grid Conduit (energizes plaza streetlamps & beacons permanently)
+  // =========================================================================
+  // Partition framing the Sector 07 West Armory alcove (z = -8.6, x from -14.0 to -5.8)
+  addSolidBox(2.8, 5.4, 0.55, -12.6, 0, -8.6, labWallMat, 'armory_wall_w');
+  addSolidBox(2.8, 5.4, 0.55, -7.2, 0, -8.6, labWallMat, 'armory_wall_e');
+  const armoryLintel = new THREE.Mesh(new THREE.BoxGeometry(2.8, 1.8, 0.65), darkSteelMat);
+  armoryLintel.position.set(-9.9, 4.5, -8.6);
+  root.add(armoryLintel);
+
+  const armoryBulkheadDoor = new THREE.Mesh(
+    new THREE.BoxGeometry(2.65, 3.6, 0.32),
+    new THREE.MeshStandardMaterial({
+      color: 0x3b444f,
+      roughness: 0.42,
+      metalness: 0.78,
+      emissive: 0x7c2d12,
+      emissiveIntensity: 0.25,
+    }),
+  );
+  armoryBulkheadDoor.position.set(-9.9, 1.8, -8.6);
+  armoryBulkheadDoor.castShadow = true;
+  armoryBulkheadDoor.receiveShadow = true;
+  root.add(armoryBulkheadDoor);
+  const armoryBulkheadCollider: Aabb2D = {
+    id: 'armory_bulkhead_door',
+    minX: -11.3,
+    maxX: -8.5,
+    minZ: -8.95,
+    maxZ: -8.25,
+    active: true,
+  };
+  colliders.push(armoryBulkheadCollider);
+
+  // Past-State Armory Override Console right outside the blocked door
+  const pastArmoryConsole = createRelayConsoleModel();
+  pastArmoryConsole.group.position.set(-7.3, 0, -7.2);
+  pastArmoryConsole.group.rotation.y = Math.PI * 0.18;
+  root.add(pastArmoryConsole.group);
+  interactables.push({
+    id: 'past_armory_console',
+    kind: 'past_armory_console',
+    x: -7.3,
+    y: 1.2,
+    z: -7.2,
+    radius: 3.1,
+    requiresEcho: 'memory',
+    label: 'Alter Past · Override 2189 Armory Seal',
+    sublabel: 'Memory [2] · Permanently unseals the blocked Armory Bulkhead in the present',
+  });
+
+  // Forgotten City Past-State Power Grid Conduit + Present-Day Streetlamps
+  const powerChunkGroup = new THREE.Group();
+  root.add(powerChunkGroup);
+  const powerConduit = createRelayConsoleModel();
+  const powerY = groundHeightAt(6.2, -40.5);
+  powerConduit.group.position.set(6.2, powerY, -40.5);
+  powerConduit.group.rotation.y = -Math.PI * 0.4;
+  powerChunkGroup.add(powerConduit.group);
+  interactables.push({
+    id: 'past_power_conduit',
+    kind: 'past_power_conduit',
+    x: 6.2,
+    y: powerY + 1.2,
+    z: -40.5,
+    radius: 3.3,
+    requiresEcho: 'memory',
+    label: 'Alter Past · Reroute Forgotten City Power Grid',
+    sublabel: 'Memory [2] · Permanently energizes streetlamps & strengthens Safe Points',
+  });
+
+  const lampPostCoords: Array<[number, number]> = [
+    [-5.8, -36.5],
+    [5.8, -46.0],
+    [-5.8, -56.5],
+    [6.2, -64.5],
+  ];
+  for (const [lx, lz] of lampPostCoords) {
+    const ly = groundHeightAt(lx, lz);
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.14, 5.2, 8), darkSteelMat);
+    pole.position.set(lx, ly + 2.6, lz);
+    pole.castShadow = !isSoftwareGl;
+    powerChunkGroup.add(pole);
+
+    const globeMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      emissive: 0x1e293b,
+      emissiveIntensity: 0.25,
+      roughness: 0.3,
+    });
+    const globe = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), globeMat);
+    globe.position.set(lx, ly + 5.25, lz);
+    powerChunkGroup.add(globe);
+    cityGridLamps.push(globe);
+  }
+  const cityGridLight = new THREE.PointLight(0xffcf88, 0, 38, 1.45);
+  cityGridLight.position.set(0, 7.5, -52);
+  scene.add(cityGridLight);
+
+  // =========================================================================
+  // ENTERABLE EAST COURTYARD SHELTER HOUSE (4th Safe Point & Hiding Refuge)
+  // =========================================================================
+  const eastShelterGroup = new THREE.Group();
+  root.add(eastShelterGroup);
+  const shY = groundHeightAt(15.7, -40.2);
+  // Floor slab
+  const shelterFloor = new THREE.Mesh(new THREE.BoxGeometry(7.6, 0.24, 8.6), labFloorMat);
+  shelterFloor.position.set(15.7, shY + 0.12, -40.2);
+  shelterFloor.receiveShadow = true;
+  eastShelterGroup.add(shelterFloor);
+  // Roof slab (sheltered refuge)
+  const shelterRoof = new THREE.Mesh(new THREE.BoxGeometry(8.0, 0.45, 9.0), concreteRuinMat);
+  shelterRoof.position.set(15.7, shY + 4.05, -40.2);
+  shelterRoof.castShadow = !isSoftwareGl;
+  shelterRoof.receiveShadow = true;
+  eastShelterGroup.add(shelterRoof);
+  // Solid walls leaving a 2.6m wide west entrance facing the main plaza road (x = 12.0, z in [-41.5, -38.9])
+  addSolidBox(0.55, 3.9, 8.4, 19.35, shY, -40.2, concreteRuinMat, 'east_house_e', !isSoftwareGl, eastShelterGroup, true);
+  addSolidBox(7.4, 3.9, 0.55, 15.7, shY, -44.3, concreteRuinMat, 'east_house_n', !isSoftwareGl, eastShelterGroup, true);
+  addSolidBox(7.4, 3.9, 0.55, 15.7, shY, -36.1, concreteRuinMat, 'east_house_s', !isSoftwareGl, eastShelterGroup, true);
+  addSolidBox(0.55, 3.9, 2.75, 12.1, shY, -42.9, concreteRuinMat, 'east_house_wn', !isSoftwareGl, eastShelterGroup, true);
+  addSolidBox(0.55, 3.9, 2.75, 12.1, shY, -37.5, concreteRuinMat, 'east_house_ws', !isSoftwareGl, eastShelterGroup, true);
+
+  // Warm sanctuary brazier lantern inside East Shelter House
+  const brazierBase = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.42, 0.65, 10), darkSteelMat);
+  brazierBase.position.set(16.6, shY + 0.45, -40.2);
+  eastShelterGroup.add(brazierBase);
+  const brazierGlow = new THREE.Mesh(
+    new THREE.SphereGeometry(0.24, 10, 8),
+    new THREE.MeshStandardMaterial({
+      color: 0xffb86c,
+      emissive: 0xff9f43,
+      emissiveIntensity: 2.2,
+      roughness: 0.25,
+    }),
+  );
+  brazierGlow.position.set(16.6, shY + 0.9, -40.2);
+  eastShelterGroup.add(brazierGlow);
+  const shelterLight = new THREE.PointLight(0xffb562, 11, 14, 1.55);
+  shelterLight.position.set(16.2, shY + 2.5, -40.2);
+  scene.add(shelterLight);
+
+  // =========================================================================
+  // SAFE POINT SANCTUARY RINGS (Visual ground beacons for all 4 Safe Points)
+  // =========================================================================
+  for (const sp of SAFE_POINTS) {
+    const ringY = groundHeightAt(sp.centerX, sp.centerZ) + 0.04;
+    const spRing = new THREE.Mesh(
+      new THREE.RingGeometry(1.45, 1.72, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0xf59e0b,
+        transparent: true,
+        opacity: 0.44,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    spRing.rotation.x = -Math.PI / 2;
+    spRing.position.set(sp.centerX, ringY, sp.centerZ);
+    root.add(spRing);
+    safePointRings.push(spRing);
+  }
+
+  // =========================================================================
+  // TACTICAL STEALTH COVER BARRIERS (Crouch behind to hide from enemies!)
+  // =========================================================================
+  const coverBarrierGroup = new THREE.Group();
+  root.add(coverBarrierGroup);
+  const barrierSpecs: Array<{ x: number; z: number; w: number; d: number; id: string }> = [
+    { id: 'cover_plaza_1', x: -3.2, z: -38.5, w: 3.1, d: 0.72 },
+    { id: 'cover_plaza_2', x: 4.5, z: -48.5, w: 0.72, d: 3.2 },
+    { id: 'cover_plaza_3', x: -3.8, z: -58.0, w: 3.2, d: 0.72 },
+    { id: 'cover_plaza_4', x: 4.2, z: -61.8, w: 3.0, d: 0.72 },
+    { id: 'cover_spire_w', x: -4.8, z: -67.5, w: 2.8, d: 0.75 },
+    { id: 'cover_spire_e', x: 4.8, z: -67.5, w: 2.8, d: 0.75 },
+  ];
+  for (const b of barrierSpecs) {
+    const by = groundHeightAt(b.x, b.z);
+    addSolidBox(b.w, 1.38, b.d, b.x, by, b.z, concreteRuinMat, b.id, !isSoftwareGl, coverBarrierGroup, true);
+  }
+
+  // =========================================================================
+  // DYNAMIC CANNON-ES PHYSICS PROPS (Crates & Barrels that tumble & emit sound)
+  // =========================================================================
+  const physicsPropsGroup = new THREE.Group();
+  root.add(physicsPropsGroup);
+  const barrelMat = new THREE.MeshStandardMaterial({
+    color: 0x8b3a2b,
+    roughness: 0.45,
+    metalness: 0.62,
+  });
+  const dynPropDefs: Array<{
+    id: string;
+    shape: 'box' | 'cylinder';
+    x: number;
+    z: number;
+    size: number;
+    mass: number;
+  }> = [
+    { id: 'phys_lab_crate_1', shape: 'box', x: -3.1, z: 1.5, size: 0.72, mass: 12 },
+    { id: 'phys_lab_barrel_1', shape: 'cylinder', x: 3.2, z: -2.2, size: 0.38, mass: 14 },
+    { id: 'phys_lab_crate_2', shape: 'box', x: -2.8, z: -12.4, size: 0.68, mass: 11 },
+    { id: 'phys_city_crate_1', shape: 'box', x: -1.8, z: -34.2, size: 0.78, mass: 13 },
+    { id: 'phys_city_barrel_1', shape: 'cylinder', x: 2.6, z: -36.5, size: 0.4, mass: 14 },
+    { id: 'phys_city_crate_2', shape: 'box', x: 8.8, z: -42.5, size: 0.76, mass: 13 },
+    { id: 'phys_city_barrel_2', shape: 'cylinder', x: -4.2, z: -44.2, size: 0.4, mass: 14 },
+    { id: 'phys_city_crate_3', shape: 'box', x: 5.2, z: -54.0, size: 0.76, mass: 13 },
+    { id: 'phys_city_barrel_3', shape: 'cylinder', x: -2.4, z: -55.4, size: 0.4, mass: 14 },
+    { id: 'phys_city_crate_4', shape: 'box', x: 7.4, z: -60.2, size: 0.74, mass: 12 },
+    { id: 'phys_city_barrel_4', shape: 'cylinder', x: -6.4, z: -65.0, size: 0.4, mass: 14 },
+    { id: 'phys_city_crate_5', shape: 'box', x: 2.2, z: -64.4, size: 0.72, mass: 12 },
+  ];
+
+  for (const pd of dynPropDefs) {
+    const py = groundHeightAt(pd.x, pd.z);
+    if (pd.shape === 'box') {
+      const h = pd.size;
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(h, h, h), crateMat);
+      mesh.position.set(pd.x, py + h * 0.5 + 0.06, pd.z);
+      mesh.castShadow = !isSoftwareGl;
+      mesh.receiveShadow = true;
+      physicsPropsGroup.add(mesh);
+      physicsPropSpecs.push({
+        id: pd.id,
+        shape: 'box',
+        mass: pd.mass,
+        x: pd.x,
+        y: py + h * 0.5 + 0.06,
+        z: pd.z,
+        hx: h * 0.5,
+        hy: h * 0.5,
+        hz: h * 0.5,
+        mesh,
+      });
+    } else {
+      const r = pd.size;
+      const h = 1.05;
+      const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 12), barrelMat);
+      mesh.position.set(pd.x, py + h * 0.5 + 0.06, pd.z);
+      mesh.castShadow = !isSoftwareGl;
+      mesh.receiveShadow = true;
+      physicsPropsGroup.add(mesh);
+      physicsPropSpecs.push({
+        id: pd.id,
+        shape: 'cylinder',
+        mass: pd.mass,
+        x: pd.x,
+        y: py + h * 0.5 + 0.06,
+        z: pd.z,
+        hx: r,
+        hy: h * 0.5,
+        hz: r,
+        mesh,
+      });
+    }
+  }
+
+  // =========================================================================
+  // SPATIAL STREAMING CHUNKS (View-Frustum & Movement-Driven Culling)
+  // =========================================================================
+  const foliageChunk = new THREE.Group();
+  root.remove(trunkInst, crownInst, rockInst);
+  foliageChunk.add(trunkInst, crownInst, rockInst);
+  root.add(foliageChunk);
+
+  streamChunks.push(
+    {
+      id: 'chunk_east_shelter',
+      region: 'forgotten_city',
+      center: new THREE.Vector3(15.7, shY + 2, -40.2),
+      radius: 10,
+      root: eastShelterGroup,
+      lights: [shelterLight],
+    },
+    {
+      id: 'chunk_power_grid',
+      region: 'forgotten_city',
+      center: new THREE.Vector3(2, 4, -50),
+      radius: 22,
+      root: powerChunkGroup,
+      lights: [cityGridLight],
+    },
+    {
+      id: 'chunk_cover_barriers',
+      region: 'forgotten_city',
+      center: new THREE.Vector3(0, 2.5, -53),
+      radius: 20,
+      root: coverBarrierGroup,
+    },
+    {
+      id: 'chunk_valley_foliage',
+      region: 'forgotten_city',
+      center: new THREE.Vector3(0, 6, -62),
+      radius: 56,
+      root: foliageChunk,
+    },
+    {
+      id: 'chunk_lab_lights',
+      region: 'facility',
+      center: new THREE.Vector3(0, 3, -2),
+      radius: 22,
+      root: new THREE.Group(),
+      lights: [labCeilingLight, labEchoLight, labObsLight, labDoorLight],
+    },
+    {
+      id: 'chunk_vault_light',
+      region: 'echo_vault',
+      center: new THREE.Vector3(0, 3, -100),
+      radius: 24,
+      root: new THREE.Group(),
+      lights: [vaultLight],
+    },
+    {
+      id: 'chunk_safehouse_light',
+      region: 'safehouse',
+      center: new THREE.Vector3(-15.5, 3, -63.5),
+      radius: 14,
+      root: new THREE.Group(),
+      lights: [safehouseLight],
+    },
+  );
+
   return {
     root,
     colliders,
+    coverBoxes,
+    physicsPropSpecs,
+    streamChunks,
     cameraWallMeshes,
     interactables,
     enemies,
@@ -1316,6 +1981,11 @@ export function buildPrototypeWorld(
     echoPedestalDevice: pedestal.deviceMesh,
     relayStatusLamp: relay.statusLamp,
     relayLever: relay.lever,
+    armoryBulkheadDoor,
+    armoryBulkheadCollider,
+    cityGridLamps,
+    cityGridLight,
+    safePointRings,
     blastDoorLeft,
     blastDoorRight,
     blastDoorCollider,
@@ -1323,7 +1993,14 @@ export function buildPrototypeWorld(
     vaultGateRight,
     vaultGateCollider,
     echoSkybridge,
+    pastBridgeGhost,
+    echoProjectionRamp,
     memoryAnchorRing,
+    safehouseStatusLamp: safehouseInterior.statusLamp,
+    safehouseWarmBulb: safehouseInterior.warmLampBulb,
+    safehouseLight,
+    tunnelGateDoor,
+    tunnelGateCollider,
     zeroPointOuterRing: zeroCore.outerRing,
     zeroPointInnerRing: zeroCore.innerRing,
     zeroPointCrystal: zeroCore.crystal,
@@ -1335,6 +2012,7 @@ export function buildPrototypeWorld(
     marcusFlame: marcusCamp.flameMesh,
     marcusLight: marcusCamp.emberLight,
     marcusTorso: marcusCamp.marcusTorso,
+    companionMarcus,
     spireBeacon: spire.beaconMesh,
     architectWorldPos,
     labCeilingLight,
@@ -1357,6 +2035,9 @@ export function buildPrototypeWorld(
         labObsLight,
         labDoorLight,
         vaultLight,
+        safehouseLight,
+        shelterLight,
+        cityGridLight,
       );
       root.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {

@@ -4,6 +4,7 @@ interface TitleOverlayProps {
   hasSave: boolean;
   onNewGame: () => void;
   onContinue: () => void;
+  onOpenSaveSlots: () => void;
   onOpenSettings: () => void;
 }
 
@@ -11,6 +12,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   hasSave,
   onNewGame,
   onContinue,
+  onOpenSaveSlots,
   onOpenSettings,
 }) => {
   return (
@@ -22,12 +24,12 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
       }}
     >
       {/* Top quiet year & prototype metadata (unboxed text, zero pills) */}
-      <div className="flex items-center gap-3 text-xs tracking-[0.22em] text-[#9fb1c4] uppercase">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tracking-[0.22em] text-[#9fb1c4] uppercase">
         <span>Year 2189</span>
         <span aria-hidden="true">·</span>
         <span>Sector 07</span>
         <span aria-hidden="true">·</span>
-        <span>Prototype 001</span>
+        <span>Prototype 002 · Forgotten City</span>
       </div>
 
       {/* Left-third negative-space Title Lockup & Menu */}
@@ -79,7 +81,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
         </svg>
 
         <p className="text-[15px] leading-relaxed text-[#b9c6d4] max-w-md mb-8">
-          Every place remembers. Every action leaves an echo. Awaken inside Sector 07, recover the Echo device, and step into the Forgotten City.
+          Every place remembers. Every action leaves an echo. Awaken inside Sector 07, master Echo Projection, restore the Old Relay Safehouse, and uncover Eve’s unwritten future.
         </p>
 
         {/* Primary CTA Stack (<= 3 actions) */}
@@ -120,6 +122,19 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
             Settings
           </button>
         </div>
+
+        <div className="mt-4">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onOpenSaveSlots();
+            }}
+            className="text-xs uppercase tracking-[0.18em] text-[#5eead4] hover:text-[#99f6e4] transition-colors cursor-pointer"
+          >
+            Save Slots & JSON Backups →
+          </button>
+        </div>
       </div>
 
       {/* Bottom single-line flat control hint */}
@@ -130,11 +145,11 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
         <span aria-hidden="true">·</span>
         <span>V Camera (1st / 3rd)</span>
         <span aria-hidden="true">·</span>
-        <span>Q Echo Vision</span>
+        <span>Q / 1–5 Echo Modes</span>
         <span aria-hidden="true">·</span>
         <span>E Interact</span>
         <span aria-hidden="true">·</span>
-        <span>Tab Bag</span>
+        <span>U Minimal HUD</span>
         <span aria-hidden="true">·</span>
         <span>Esc Pause</span>
       </div>

@@ -12,8 +12,8 @@ import {
   CRAFTING_RECIPES,
   DEFAULT_KEY_BINDINGS,
   ENEMY_ARCHETYPES,
+  EVE_INVESTIGATION_CLUES,
   MARCUS_DIALOGUE_CHOICES,
-  SAVE_STORAGE_KEY,
   STORY_LOGS,
   WEAPON_DEFS,
   WEAPON_ORDER,
@@ -21,32 +21,68 @@ import {
   WEATHER_ORDER,
   addInventoryItem,
   applyCraftRecipe,
+  applyMitigatedPlayerDamage,
+  applyWeaponStatUpgrade,
   applyWeaponUpgrade,
+  computeDurabilityWear,
+  computeEnemyKillReward,
   computeMissionStage,
   computeWeaponCooldown,
   computeWeaponDamage,
+  computeWeaponMaxDurability,
+  computeWeaponRange,
   createInitialInventory,
   createInitialPlayer,
   createInitialSurvival,
   createInitialWorldFlags,
   evaluateBlockOrParry,
-  evaluateEnemyPerception,
   formatKeyCode,
   getMissionObjective,
   groundHeightAt,
-  parseSaveFile,
+  repairWeaponDurability,
   resolveCircleAabbCollisions,
-  serializeSaveFile,
   tickSurvival,
   togglePlayerCameraMode,
   useConsumableItem,
   validateDoorKeypad,
 } from './rules';
+import {
+  applyEchoDeviceUpgrade,
+  applySafehouseRepair,
+  getMaxEchoEnergy,
+  getProjectionDuration,
+  transferStashItem,
+} from './systems/EchoManager';
+import {
+  evaluateCompanionDecision,
+  evaluateReactivePerception,
+  mapAiStateToBehavior,
+} from './systems/EnemyAI';
+import {
+  applyPastMemoryAlteration,
+  evaluateStealthStatus,
+  isLineOfSightBlocked,
+} from './systems/MemoryAlterationSystem';
+import { PhysicsWorld } from './systems/PhysicsWorld';
+import { solveBotLocomotion, solveHumanLocomotion } from './systems/LocomotionSolver';
+import {
+  deleteSaveSlot,
+  exportSaveJson,
+  getMostRecentSave,
+  importSaveJson,
+  listSaveSlots,
+  loadFromSlot,
+  saveToSlot,
+} from './systems/SaveManager';
+import { WorldStreamer } from './systems/WorldStreamer';
 import { createProceduralTextures, type ProceduralTexturePack } from './textures';
 import type {
   BossHudStatus,
+  CompanionHudStatus,
   EchoMode,
   EndingId,
+  EnvironmentalSoundEvent,
+  EnvironmentalSoundKind,
   GameOverReason,
   GamePhase,
   GameSettings,
@@ -55,12 +91,17 @@ import type {
   ItemId,
   MemoryAlterationChoice,
   MinimapEntity,
+  NearestThreatHud,
   PlayerSnapshot,
   RegionId,
   SaveFileV1,
+  SaveSlotId,
+  SaveSlotSummary,
+  StealthStatus,
   SubtitleCue,
   SurvivalStats,
   WeaponId,
+  WeaponStatKey,
   WeatherKind,
   WorldFlags,
 } from './types';
@@ -72,8 +113,10 @@ export interface EngineCallbacks {
   onOpenDialogue: () => void;
   onOpenMemoryChoice: () => void;
   onOpenEndingChoice: () => void;
+  onOpenSafehouse: () => void;
   onToggleInventory: () => void;
   onToggleJournal: () => void;
+  onToggleMinimalHud: () => void;
 }
 
 const MAX_PARTICLES = 64;
@@ -103,6 +146,8 @@ export class LastEchoEngine {
   private playerRig: HumanoidJointRig;
   private fpRig: FirstPersonViewmodelRig;
   private audio: EchoAudioEngine;
+  private physics: PhysicsWorld;
+  private streamer: WorldStreamer;
 
   // Game state
   private phase: GamePhase = 'title';
@@ -115,11 +160,18 @@ export class LastEchoEngine {
   private player: PlayerSnapshot = createInitialPlayer();
   private survival: SurvivalStats = createInitialSurvival();
   private inventory: Partial<Record<ItemId, number>> = createInitialInventory();
+  private safehouseStash: Partial<Record<ItemId, number>> = {};
   private backpackCapacity = BASE_BACKPACK_CAPACITY;
   private worldFlags: WorldFlags = createInitialWorldFlags();
   private settings: GameSettings = {
     quality: 'high',
     mouseSensitivity: 1.0,
+    touchAimSensitivity: 1.0,
+    touchButtonScale: 1.0,
+    touchLayout: 'standard',
+    autoAim: true,
+    haptics: true,
+    minimalHud: false,
     subtitles: true,
     voicedLogs: true,
     invertY: false,
@@ -132,13 +184,23 @@ export class LastEchoEngine {
   private interactPrompt: InteractPrompt | null = null;
   private activeInteractable: WorldInteractable | null = null;
   private activeEnemyWarning: string | null = null;
+  private stealthStatus: StealthStatus = 'exposed';
+  private activeSafePointName: string | null = null;
+  private nearestThreat: NearestThreatHud | null = null;
 
-  // Physics, kinematics, combat parry/block, dash & visual FX
+  // Physics, kinematics, combat parry/block, dash, Echo Projection & visual FX
   private playerVy = 0;
+  private playerVelocity = { x: 0, z: 0 };
+  private moveVelX = 0;
+  private moveVelZ = 0;
+  private prevPlayerYaw = 0;
+  private playerTurnRate = 0;
+  private lastStrafeNorm = 0;
   private grounded = true;
   private coyoteTimer = 0;
   private jumpBufferTimer = 0;
   private landingDip = 0;
+  private damageIframes = 0;
   private dashTimer = 0;
   private dashCooldown = 0;
   private dashDirX = 0;
@@ -147,6 +209,8 @@ export class LastEchoEngine {
   private blockTapTimer = 0;
   private parryWindow = 0;
   private parryFlash = 0;
+  private projectionTimer = 0;
+  private projectionMaxTimer = 12;
   private walkDist = 0;
   private footstepAccum = 0;
   private elapsedSeconds = 0;
@@ -159,16 +223,36 @@ export class LastEchoEngine {
   private attackSwingMax = 0.28;
   private heavyAttackActive = false;
   private doorOpenProgress = 0;
+  private armoryBulkheadProgress = 0;
   private vaultGateOpenProgress = 0;
+  private tunnelGateOpenProgress = 0;
   private endingCinematicTimer = -1;
   private modalOpen = false;
   private gamepadConnected = false;
   private prevGamepadButtons: boolean[] = [];
 
-  // Dynamic Flashlight, Muzzle Flash & 3D Echo Shockwave Ring
+  // Reactive AI environmental sounds (gunshot, decoy, physics impacts, footsteps, echoes), World Events & Companion
+  private soundEvents: EnvironmentalSoundEvent[] = [];
+  private soundEventSeq = 0;
+  private weaponNoisePos = { x: 0, z: 0 };
+  private weaponNoiseTimer = 0;
+  private physicsNoisePos = { x: 0, z: 0 };
+  private physicsNoiseTimer = 0;
+  private footstepNoisePos = { x: 0, z: 0 };
+  private footstepNoiseTimer = 0;
+  private worldEventTimer = 28;
+  private worldEventBanner: string | null = null;
+  private worldEventBannerTimer = 0;
+  private companionStateLabel = 'Camp Watch';
+  private frameTimeAccum = 0;
+  private frameCountAccum = 0;
+  private adaptiveDprFactor = 1.0;
+
+  // Dynamic Flashlight, Muzzle Flash, Hero Rim Light & 3D Echo Shockwave Ring
   private flashlight: THREE.SpotLight;
   private flashlightTarget: THREE.Object3D;
   private muzzleLight: THREE.PointLight;
+  private heroRimLight: THREE.PointLight;
   private muzzleFlashTimer = 0;
   private echoShockwaveRing: THREE.Mesh;
   private echoShockwaveTimer = 0;
@@ -274,8 +358,46 @@ export class LastEchoEngine {
     this.textures = createProceduralTextures(this.renderer.capabilities.getMaxAnisotropy());
     this.world = buildPrototypeWorld(this.scene, this.textures, this.isSoftwareGl);
 
+    // Real-time cannon-es rigid-body physics world for interactive crates & barrels
+    this.physics = new PhysicsWorld(-18);
+    for (const box of this.world.colliders) {
+      if (box.active === false) continue;
+      if (box.id === 'armory_bulkhead_door' || box.id === 'blast_door' || box.id === 'tunnel_gate') continue;
+      const baseY = groundHeightAt((box.minX + box.maxX) * 0.5, (box.minZ + box.maxZ) * 0.5);
+      this.physics.addStaticBox(box.minX, box.maxX, box.minZ, box.maxZ, box.maxY ?? 4.2, baseY);
+    }
+    for (const prop of this.world.physicsPropSpecs) {
+      if (prop.shape === 'box') {
+        this.physics.addDynamicBox(
+          prop.id,
+          prop.mass,
+          { x: prop.x, y: prop.y, z: prop.z },
+          { x: prop.hx, y: prop.hy, z: prop.hz },
+          prop.mesh,
+        );
+      } else {
+        this.physics.addDynamicCylinder(
+          prop.id,
+          prop.mass,
+          { x: prop.x, y: prop.y, z: prop.z },
+          prop.hx,
+          prop.hy * 2,
+          prop.mesh,
+        );
+      }
+    }
+
+    // Movement & view-frustum spatial streamer for PC & mobile load optimization
+    this.streamer = new WorldStreamer();
+    for (const chunk of this.world.streamChunks) {
+      this.streamer.registerChunk(chunk);
+    }
+
     // Explorer protagonist rig (3rd person) + First-Person Viewmodel Arms (attached to camera)
-    this.playerRig = createExplorerModel(this.textures.contactShadowMap);
+    this.playerRig = createExplorerModel(this.textures.contactShadowMap, {
+      armorBump: this.textures.armorBump,
+      fabricBump: this.textures.fabricBump,
+    });
     this.playerRig.root.position.set(this.player.x, this.player.y, this.player.z);
     this.scene.add(this.playerRig.root);
 
@@ -312,9 +434,12 @@ export class LastEchoEngine {
     this.scene.add(this.flashlight, this.flashlightTarget);
     this.flashlight.target = this.flashlightTarget;
 
-    // Brief Muzzle Flash Light
+    // Brief Muzzle Flash Light + Cinematic Hero Rim Light for PBR armor & fabric specular highlights
     this.muzzleLight = new THREE.PointLight(0xffcf77, 0, 9, 1.8);
     this.scene.add(this.muzzleLight);
+    this.heroRimLight = new THREE.PointLight(0x7cc4e8, 2.1, 8.5, 1.6);
+    this.heroRimLight.position.set(this.player.x, this.player.y + 2.3, this.player.z + 1.5);
+    this.scene.add(this.heroRimLight);
 
     // 3D Echo Vision Expanding Shockwave Ring
     this.echoShockwaveRing = new THREE.Mesh(
@@ -360,6 +485,7 @@ export class LastEchoEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.renderer.render(this.scene, this.camera);
   }
 
   public setModalOpen(open: boolean): void {
@@ -383,15 +509,22 @@ export class LastEchoEngine {
       this.renderer.shadowMap.enabled = false;
       return;
     }
-    if (preset === 'low') {
-      this.renderer.setPixelRatio(1);
-      this.renderer.shadowMap.enabled = false;
-    } else if (preset === 'medium') {
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.35));
-      this.renderer.shadowMap.enabled = true;
-    } else {
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-      this.renderer.shadowMap.enabled = true;
+    const baseDpr =
+      preset === 'low'
+        ? 1
+        : preset === 'medium'
+          ? Math.min(window.devicePixelRatio, 1.35)
+          : Math.min(window.devicePixelRatio, 2);
+    this.renderer.setPixelRatio(Math.max(0.85, baseDpr * this.adaptiveDprFactor));
+    this.renderer.shadowMap.enabled = preset !== 'low';
+  }
+
+  private triggerHaptic(ms: number): void {
+    if (!this.settings.haptics) return;
+    try {
+      navigator.vibrate?.(ms);
+    } catch {
+      // Ignore environments without vibration API
     }
   }
 
@@ -414,22 +547,24 @@ export class LastEchoEngine {
     this.emitHud();
   }
 
-  public continueSavedGame(): boolean {
-    const save = parseSaveFile(localStorage.getItem(SAVE_STORAGE_KEY));
-    if (!save) return false;
+  private hydrateFromSave(save: SaveFileV1, label: string): void {
     this.audio.unlock();
     this.resetWorldState();
     this.elapsedSeconds = save.elapsedSeconds;
     this.region = save.region;
-    this.player = { ...save.player };
+    this.player = { ...save.player, unlockedWeapons: [...save.player.unlockedWeapons] };
     this.survival = { ...save.survival };
     this.inventory = { ...save.inventory };
+    this.safehouseStash = { ...(save.safehouseStash ?? {}) };
     this.backpackCapacity = save.backpackCapacity || BASE_BACKPACK_CAPACITY;
     this.worldFlags = {
       ...save.worldFlags,
       collectedPickupIds: [...save.worldFlags.collectedPickupIds],
       discoveredLogIds: [...(save.worldFlags.discoveredLogIds ?? [])],
+      investigationClues: [...(save.worldFlags.investigationClues ?? [])],
     };
+    this.survival.maxEchoEnergy = getMaxEchoEnergy(this.worldFlags.echoUpgradeLevel);
+    this.projectionMaxTimer = getProjectionDuration(this.worldFlags.echoUpgradeLevel);
     this.applyWorldFlagsToScene();
     this.phase = 'playing';
     this.gameOverReason = null;
@@ -437,37 +572,91 @@ export class LastEchoEngine {
     this.keysHeld.clear();
     this.syncBodyState();
     this.snapGameplayCamera();
-    this.showSubtitle('Archive Restored', 'Checkpoint loaded from local memory.', 'system', 3.5);
+    this.showSubtitle('Archive Restored', `Loaded checkpoint (${label}).`, 'system', 3.5);
+    this.emitHud();
+  }
+
+  public continueSavedGame(): boolean {
+    const save = getMostRecentSave();
+    if (!save) return false;
+    this.hydrateFromSave(save, save.slotLabel || 'Latest');
+    return true;
+  }
+
+  public loadGameFromSlot(slotId: SaveSlotId): boolean {
+    const { save, corrupted } = loadFromSlot(slotId);
+    if (corrupted) {
+      this.showSubtitle('Archive Corrupted', 'Selected save slot is damaged. You can clear or import a backup.', 'system', 4.0);
+      this.emitHud();
+      return false;
+    }
+    if (!save) return false;
+    this.hydrateFromSave(save, save.slotLabel || slotId);
+    return true;
+  }
+
+  public buildSaveFile(slotId: SaveSlotId = 'autosave'): SaveFileV1 {
+    const stage = computeMissionStage(this.player.hasEchoDevice, this.region, this.worldFlags);
+    return {
+      version: 1,
+      savedAt: Date.now(),
+      slotId,
+      elapsedSeconds: Math.round(this.elapsedSeconds),
+      missionStage: stage,
+      region: this.region,
+      player: { ...this.player, unlockedWeapons: [...this.player.unlockedWeapons] },
+      survival: { ...this.survival },
+      inventory: { ...this.inventory },
+      safehouseStash: { ...this.safehouseStash },
+      backpackCapacity: this.backpackCapacity,
+      worldFlags: {
+        ...this.worldFlags,
+        collectedPickupIds: [...this.worldFlags.collectedPickupIds],
+        discoveredLogIds: [...this.worldFlags.discoveredLogIds],
+        investigationClues: [...this.worldFlags.investigationClues],
+      },
+    };
+  }
+
+  public saveGame(slotId: SaveSlotId = 'autosave', silent = false): boolean {
+    const save = this.buildSaveFile(slotId);
+    const res = saveToSlot(slotId, save);
+    if (!res.ok) return false;
+    if (!silent) {
+      this.showSubtitle(
+        'Archive Saved',
+        slotId === 'autosave' ? 'Autosave updated locally.' : `Saved progress to ${slotId.replace('_', ' ').toUpperCase()}.`,
+        'system',
+        2.6,
+      );
+    }
     this.emitHud();
     return true;
   }
 
-  public saveGame(): boolean {
-    try {
-      const stage = computeMissionStage(this.player.hasEchoDevice, this.region, this.worldFlags);
-      const save: SaveFileV1 = {
-        version: 1,
-        savedAt: Date.now(),
-        elapsedSeconds: Math.round(this.elapsedSeconds),
-        missionStage: stage,
-        region: this.region,
-        player: { ...this.player, unlockedWeapons: [...this.player.unlockedWeapons] },
-        survival: { ...this.survival },
-        inventory: { ...this.inventory },
-        backpackCapacity: this.backpackCapacity,
-        worldFlags: {
-          ...this.worldFlags,
-          collectedPickupIds: [...this.worldFlags.collectedPickupIds],
-          discoveredLogIds: [...this.worldFlags.discoveredLogIds],
-        },
-      };
-      localStorage.setItem(SAVE_STORAGE_KEY, serializeSaveFile(save));
-      this.showSubtitle('Archive Saved', 'Progress saved locally.', 'system', 2.8);
-      this.emitHud();
-      return true;
-    } catch {
-      return false;
+  public deleteSlot(slotId: SaveSlotId): boolean {
+    return deleteSaveSlot(slotId);
+  }
+
+  public getSaveSlots(): SaveSlotSummary[] {
+    return listSaveSlots();
+  }
+
+  public exportSlotJson(slotId?: SaveSlotId): string {
+    if (slotId) {
+      const { save } = loadFromSlot(slotId);
+      if (save) return exportSaveJson(save);
     }
+    return exportSaveJson(this.buildSaveFile(slotId ?? 'slot_1'));
+  }
+
+  public importSaveFromJson(raw: string, targetSlot: SaveSlotId = 'slot_1'): { ok: boolean; error?: string } {
+    const res = importSaveJson(raw);
+    if (!res.ok) return res;
+    const saved = saveToSlot(targetSlot, res.save);
+    if (!saved.ok) return saved;
+    this.hydrateFromSave(res.save, `Imported ${targetSlot.replace('_', ' ')}`);
+    return { ok: true };
   }
 
   public pauseGame(): void {
@@ -506,6 +695,7 @@ export class LastEchoEngine {
     this.player = createInitialPlayer();
     this.survival = createInitialSurvival();
     this.inventory = createInitialInventory();
+    this.safehouseStash = {};
     this.backpackCapacity = BASE_BACKPACK_CAPACITY;
     this.worldFlags = createInitialWorldFlags();
     this.region = 'facility';
@@ -517,6 +707,9 @@ export class LastEchoEngine {
     this.dashCooldown = 0;
     this.doorOpenProgress = 0;
     this.vaultGateOpenProgress = 0;
+    this.tunnelGateOpenProgress = 0;
+    this.projectionTimer = 0;
+    this.projectionMaxTimer = getProjectionDuration(0);
     this.blocking = false;
     this.blockTapTimer = 0;
     this.parryWindow = 0;
@@ -531,17 +724,38 @@ export class LastEchoEngine {
     this.echoShockwaveTimer = 0;
     this.echoShockwaveRing.visible = false;
     this.activeEnemyWarning = null;
+    this.soundEvents = [];
+    this.weaponNoiseTimer = 0;
+    this.physicsNoiseTimer = 0;
+    this.footstepNoiseTimer = 0;
+    this.worldEventTimer = 28;
+    this.worldEventBanner = null;
+    this.worldEventBannerTimer = 0;
+    this.companionStateLabel = 'Camp Watch';
 
     if (this.activeDecoy) {
       this.scene.remove(this.activeDecoy.mesh);
       this.activeDecoy = null;
     }
 
+    // Reset Companion Marcus
+    const cm = this.world.companionMarcus;
+    cm.x = -9.8;
+    cm.z = -49.5;
+    cm.hp = cm.maxHp;
+    cm.fireCooldown = 0;
+    cm.root.visible = false;
+    this.world.marcusTorso.visible = true;
+
     // Reset enemies (including Spire Guardian mini-boss)
     for (const enemy of this.world.enemies) {
       enemy.x = enemy.homeX;
       enemy.z = enemy.homeZ;
       enemy.y = groundHeightAt(enemy.x, enemy.z);
+      enemy.lastKnownX = enemy.homeX;
+      enemy.lastKnownZ = enemy.homeZ;
+      enemy.hasLastKnownPos = false;
+      enemy.searchTimer = 0;
       enemy.hp = enemy.maxHp;
       enemy.shielded = enemy.kind === 'guardian';
       enemy.shieldTimer = 0;
@@ -566,6 +780,33 @@ export class LastEchoEngine {
     }
   }
 
+  private emitEnvironmentalSound(
+    kind: EnvironmentalSoundKind,
+    x: number,
+    z: number,
+    radius: number,
+    loudness: number,
+    duration: number,
+  ): void {
+    if (kind === 'footstep' || kind === 'decoy') {
+      const idx = this.soundEvents.findIndex((ev) => ev.kind === kind);
+      if (idx >= 0) this.soundEvents.splice(idx, 1);
+    }
+    this.soundEvents.push({
+      id: `snd_${++this.soundEventSeq}`,
+      kind,
+      x,
+      z,
+      radius,
+      loudness,
+      remaining: duration,
+      maxDuration: duration,
+    });
+    if (this.soundEvents.length > 10) {
+      this.soundEvents.shift();
+    }
+  }
+
   private triggerEchoShockwave(colorHex: number): void {
     this.echoShockwaveTimer = 0.72;
     this.echoShockwaveRing.visible = true;
@@ -574,6 +815,7 @@ export class LastEchoEngine {
     const mat = this.echoShockwaveRing.material as THREE.MeshBasicMaterial;
     mat.color.setHex(colorHex);
     mat.opacity = 0.85;
+    this.emitEnvironmentalSound('echo_pulse', this.player.x, this.player.z, 15.5, 0.9, 3.0);
   }
 
   private applyWorldFlagsToScene(): void {
@@ -610,6 +852,47 @@ export class LastEchoEngine {
     // Cause & Effect Reconstructed Echo Skybridge visibility
     this.world.echoSkybridge.visible = this.worldFlags.memoryChoice === 'bridge_restored';
 
+    // Old Relay Safehouse warm light & terminal status
+    const shLampMat = this.world.safehouseStatusLamp.material as THREE.MeshStandardMaterial;
+    const shBulbMat = this.world.safehouseWarmBulb.material as THREE.MeshStandardMaterial;
+    if (this.worldFlags.safehouseRepaired) {
+      shLampMat.color.setHex(0x5eead4);
+      shLampMat.emissive.setHex(0x22d3ee);
+      shBulbMat.emissiveIntensity = 2.0;
+      this.world.safehouseLight.intensity = 13.5;
+    } else {
+      shLampMat.color.setHex(0xe09f3e);
+      shLampMat.emissive.setHex(0xe09f3e);
+      shBulbMat.emissiveIntensity = 0.55;
+      this.world.safehouseLight.intensity = 4.5;
+    }
+
+    // East Plaza Underground Maintenance Tunnel bulkhead state
+    this.tunnelGateOpenProgress = this.worldFlags.tunnelGateOpened ? 1 : 0;
+    this.world.tunnelGateCollider.active = !this.worldFlags.tunnelGateOpened;
+    this.world.tunnelGateDoor.position.y = 3.55 + this.tunnelGateOpenProgress * 3.8;
+
+    // Past-State Memory Alteration 1: Sector 07 Armory Bulkhead Door
+    this.armoryBulkheadProgress = this.worldFlags.pastArmoryOpened ? 1 : 0;
+    this.world.armoryBulkheadCollider.active = !this.worldFlags.pastArmoryOpened;
+    this.world.armoryBulkheadDoor.position.y = 1.8 + this.armoryBulkheadProgress * 3.45;
+    const armoryMat = this.world.armoryBulkheadDoor.material as THREE.MeshStandardMaterial;
+    armoryMat.emissive.setHex(this.worldFlags.pastArmoryOpened ? 0x14b8a6 : 0x7c2d12);
+
+    // Past-State Memory Alteration 2: Forgotten City Power Grid Streetlamps
+    const gridOn = this.worldFlags.pastPowerRerouted;
+    this.world.cityGridLight.intensity = gridOn ? 18 : 0;
+    for (const lamp of this.world.cityGridLamps) {
+      const mat = lamp.material as THREE.MeshStandardMaterial;
+      mat.color.setHex(gridOn ? 0xffe4b5 : 0x475569);
+      mat.emissive.setHex(gridOn ? 0xf59e0b : 0x1e293b);
+      mat.emissiveIntensity = gridOn ? 2.4 : 0.25;
+    }
+
+    // Companion Marcus visibility sync
+    this.world.marcusTorso.visible = !this.worldFlags.marcusFollowing;
+    this.world.companionMarcus.root.visible = this.worldFlags.marcusFollowing;
+
     // Sync defeated boss from saved state
     if (this.worldFlags.bossDefeated) {
       const boss = this.world.enemies.find((e) => e.kind === 'guardian');
@@ -621,7 +904,7 @@ export class LastEchoEngine {
       }
     }
 
-    // Pickups, Weapon Caches & Story Logs collected state
+    // Pickups, Weapon Caches, Story Logs & Eve Investigation Clues collected state
     for (const item of this.world.interactables) {
       if (item.kind === 'pickup') {
         const isCollected = this.worldFlags.collectedPickupIds.includes(item.id);
@@ -632,6 +915,10 @@ export class LastEchoEngine {
         item.collected = unlocked;
       } else if (item.kind === 'story_log' && item.logId) {
         item.collected = this.worldFlags.discoveredLogIds.includes(item.logId);
+      } else if (item.kind === 'investigation_clue' && item.clueId) {
+        const found = this.worldFlags.investigationClues.includes(item.clueId);
+        item.collected = found;
+        if (item.mesh) item.mesh.visible = !found;
       }
     }
 
@@ -678,9 +965,31 @@ export class LastEchoEngine {
     if (mode !== 'off') {
       this.echoPulseFlash = wasOff ? 1.0 : 0.45;
       const ringColor =
-        mode === 'trace' ? 0x5eead4 : mode === 'memory' ? 0x38bdf8 : mode === 'resonance' ? 0x34d399 : 0xf59e0b;
+        mode === 'trace'
+          ? 0x5eead4
+          : mode === 'memory'
+            ? 0x38bdf8
+            : mode === 'resonance'
+              ? 0xe09f3e
+              : mode === 'projection'
+                ? 0x2dd4bf
+                : 0xa78bfa;
       this.triggerEchoShockwave(ringColor);
       this.audio.playEchoToggle(true);
+      this.triggerHaptic(18);
+
+      // 5th Echo Ability — Echo Projection [5]: Materializes hard-light ramp to West Balcony & opens conduits
+      if (mode === 'projection') {
+        this.projectionMaxTimer = getProjectionDuration(this.worldFlags.echoUpgradeLevel);
+        this.projectionTimer = this.projectionMaxTimer;
+        this.world.echoProjectionRamp.visible = true;
+        this.showSubtitle(
+          'Echo Projection Active',
+          `Hard-light ramp materialized beside the West Safehouse (${Math.round(this.projectionMaxTimer)}s) — also unseals the East Maintenance Tunnel!`,
+          'echo',
+          4.5,
+        );
+      }
 
       // Echo Resonance [3] shatters the Spire Guardian's golden shield within 16m!
       if (mode === 'resonance') {
@@ -799,6 +1108,96 @@ export class LastEchoEngine {
     );
   }
 
+  public applyTouchLook(deltaYaw: number, deltaPitch: number): void {
+    if (this.phase !== 'playing' || this.modalOpen || this.endingCinematicTimer >= 0) return;
+    const inv = this.settings.invertY ? -1 : 1;
+    this.player.yaw -= deltaYaw * this.settings.touchAimSensitivity;
+    this.player.pitch = THREE.MathUtils.clamp(
+      this.player.pitch - deltaPitch * this.settings.touchAimSensitivity * inv,
+      -0.85,
+      0.85,
+    );
+  }
+
+  public repairSafehouse(): boolean {
+    if (this.worldFlags.safehouseRepaired) return false;
+    const res = applySafehouseRepair(this.inventory);
+    if (!res.success) return false;
+    this.inventory = res.inventory;
+    this.worldFlags.safehouseRepaired = true;
+    this.applyWorldFlagsToScene();
+    this.audio.playKeypadBeep(true);
+    this.triggerHaptic(35);
+    this.showSubtitle(
+      'Old Relay Safehouse Online',
+      'Warm tungsten lighting restored! Safe sanctuary, fast Echo recharge, and Autosave active.',
+      'echo',
+      5.0,
+    );
+    this.saveGame('autosave', true);
+    this.emitHud();
+    return true;
+  }
+
+  public restAtSafehouse(): void {
+    this.survival.health = this.survival.maxHealth;
+    this.survival.stamina = this.survival.maxStamina;
+    this.survival.echoEnergy = this.survival.maxEchoEnergy;
+    this.survival.hunger = Math.max(this.survival.hunger, 85);
+    this.survival.temperature = 36.8;
+    this.audio.playPickup();
+    this.triggerHaptic(24);
+    this.saveGame('autosave', true);
+    this.showSubtitle(
+      'Safehouse Rest',
+      'Recovered full Health, Stamina & Echo Energy. Checkpoint autosaved.',
+      'system',
+      3.5,
+    );
+    this.emitHud();
+  }
+
+  public upgradeEchoDevice(): boolean {
+    const res = applyEchoDeviceUpgrade(this.inventory, this.worldFlags.echoUpgradeLevel);
+    if (!res.success) return false;
+    this.inventory = res.inventory;
+    this.worldFlags.echoUpgradeLevel = res.echoUpgradeLevel;
+    this.survival.maxEchoEnergy = res.maxEchoEnergy;
+    this.survival.echoEnergy = res.maxEchoEnergy;
+    this.projectionMaxTimer = getProjectionDuration(res.echoUpgradeLevel);
+    this.audio.playEchoToggle(true);
+    this.triggerHaptic(30);
+    this.showSubtitle(
+      'Echo Gauntlet Calibrated',
+      `Calibration Lv.${res.echoUpgradeLevel}: Max Echo Energy ${res.maxEchoEnergy} · Projection ${this.projectionMaxTimer}s.`,
+      'echo',
+      4.2,
+    );
+    this.saveGame('autosave', true);
+    this.emitHud();
+    return true;
+  }
+
+  public stashItemToSafehouse(itemId: ItemId): boolean {
+    const res = transferStashItem(this.inventory, this.safehouseStash, itemId, 24);
+    if (!res.ok) return false;
+    this.inventory = res.source;
+    this.safehouseStash = res.target;
+    this.audio.playKeypadBeep();
+    this.emitHud();
+    return true;
+  }
+
+  public withdrawItemFromSafehouse(itemId: ItemId): boolean {
+    const res = transferStashItem(this.safehouseStash, this.inventory, itemId, this.backpackCapacity);
+    if (!res.ok) return false;
+    this.safehouseStash = res.source;
+    this.inventory = res.target;
+    this.audio.playPickup();
+    this.emitHud();
+    return true;
+  }
+
   public submitKeypadCode(code: string): { unlocked: boolean; reason: string } {
     const result = validateDoorKeypad(code, this.worldFlags.labPowerRestored);
     this.audio.playKeypadBeep(result.unlocked);
@@ -865,6 +1264,55 @@ export class LastEchoEngine {
     return true;
   }
 
+  public upgradeWeaponStat(weaponId: WeaponId, stat: WeaponStatKey): boolean {
+    const res = applyWeaponStatUpgrade({
+      combatPoints: this.player.combatPoints,
+      weaponId,
+      stat,
+      unlockedWeapons: this.player.unlockedWeapons,
+      weaponStatUpgrades: this.player.weaponStatUpgrades,
+      weaponDurability: this.player.weaponDurability,
+    });
+    if (!res.success) return false;
+    this.player.combatPoints = res.combatPoints;
+    this.player.weaponStatUpgrades = res.weaponStatUpgrades;
+    this.player.weaponDurability = res.weaponDurability;
+    this.audio.playPickup();
+    const lvl = res.weaponStatUpgrades[weaponId][stat];
+    const statName = stat === 'damage' ? 'Damage' : stat === 'range' ? 'Range' : 'Durability';
+    this.showSubtitle(
+      'Combat Upgrade',
+      `${WEAPON_DEFS[weaponId].name} ${statName} upgraded to Lv.${lvl} (-${res.cost} CP).`,
+      'echo',
+      3.5,
+    );
+    this.saveGame('autosave', true);
+    this.emitHud();
+    return true;
+  }
+
+  public repairWeapon(weaponId: WeaponId): boolean {
+    const res = repairWeaponDurability({
+      combatPoints: this.player.combatPoints,
+      weaponId,
+      weaponStatUpgrades: this.player.weaponStatUpgrades,
+      weaponDurability: this.player.weaponDurability,
+    });
+    if (!res.success) return false;
+    this.player.combatPoints = res.combatPoints;
+    this.player.weaponDurability = res.weaponDurability;
+    this.audio.playPickup();
+    this.showSubtitle(
+      'Weapon Repaired',
+      `${WEAPON_DEFS[weaponId].name} restored to 100% durability (-${res.cost} CP).`,
+      'system',
+      3.0,
+    );
+    this.saveGame('autosave', true);
+    this.emitHud();
+    return true;
+  }
+
   public startBlock(): void {
     if (this.phase !== 'playing' || this.modalOpen || this.endingCinematicTimer >= 0) return;
     if (!this.blocking) {
@@ -891,31 +1339,35 @@ export class LastEchoEngine {
   }
 
   public applyMemoryAlteration(choice: MemoryAlterationChoice): void {
+    if (choice === 'bridge_restored' || choice === 'anomalies_suppressed') {
+      const outcome = applyPastMemoryAlteration(this.worldFlags, choice);
+      this.worldFlags = outcome.nextFlags;
+      this.applyWorldFlagsToScene();
+      this.updateEchoVisualLayer();
+      this.echoPulseFlash = 1.0;
+      this.triggerEchoShockwave(choice === 'bridge_restored' ? 0x38bdf8 : 0x34d399);
+      this.audio.playEchoToggle(true);
+      this.trauma = Math.min(1, this.trauma + 0.35);
+
+      if (choice === 'bridge_restored') {
+        this.showSubtitle(
+          outcome.headline,
+          'Overpass Skybridge permanently reconstructed at 5.4m! Climb either ladder to cross—warning: Spire anomalies stirred!',
+          'echo',
+          6.0,
+        );
+      } else {
+        const hollow = this.world.enemies.find((e) => e.kind === 'hollow' && e.state !== 'ko');
+        if (hollow) hollow.hp = Math.min(hollow.hp, 30);
+        this.showSubtitle(outcome.headline, outcome.detail, 'echo', 6.0);
+      }
+      this.saveGame('autosave', true);
+      this.emitHud();
+      return;
+    }
     this.worldFlags.memoryChoice = choice;
     this.applyWorldFlagsToScene();
-    this.echoPulseFlash = 1.0;
-    this.triggerEchoShockwave(choice === 'bridge_restored' ? 0x38bdf8 : 0x34d399);
-    this.audio.playEchoToggle(true);
-    this.trauma = Math.min(1, this.trauma + 0.35);
-
-    if (choice === 'bridge_restored') {
-      this.showSubtitle(
-        'Memory Altered · Cause & Effect',
-        'Overpass Skybridge reconstructed at 5.4m! Climb either ladder to cross—warning: Spire anomalies stirred!',
-        'echo',
-        6.0,
-      );
-    } else if (choice === 'anomalies_suppressed') {
-      const hollow = this.world.enemies.find((e) => e.kind === 'hollow' && e.state !== 'ko');
-      if (hollow) hollow.hp = Math.min(hollow.hp, 30);
-      this.showSubtitle(
-        'Memory Altered · Cause & Effect',
-        'Power diverted! Plaza Memory Hollow weakened and Spire Guardian shield recharge slowed.',
-        'echo',
-        6.0,
-      );
-    }
-    this.saveGame();
+    this.saveGame('autosave', true);
     this.emitHud();
   }
 
@@ -944,7 +1396,13 @@ export class LastEchoEngine {
     this.endingCinematicTimer = 0;
     this.echoPulseFlash = 1.0;
     this.triggerEchoShockwave(
-      endingId === 'restore_humanity' ? 0x5eead4 : endingId === 'merge_lattice' ? 0x38bdf8 : 0xe09f3e,
+      endingId === 'restore_humanity'
+        ? 0x5eead4
+        : endingId === 'merge_lattice'
+          ? 0x38bdf8
+          : endingId === 'rewrite_timeline'
+            ? 0xa78bfa
+            : 0xe09f3e,
     );
     this.audio.playEndingChord();
     this.showSubtitle(
@@ -953,11 +1411,13 @@ export class LastEchoEngine {
         ? 'Override accepted. Streaming humanity’s consciousness back to the living skyline...'
         : endingId === 'merge_lattice'
           ? 'Neural synchronization complete. Subject 07 merges with the Zero-Point Lattice...'
-          : 'Core destabilization initiated. Shattering the Architect’s archive forever...',
+          : endingId === 'rewrite_timeline'
+            ? 'Composite Paradox verified. Projecting an unwritten future with Eve...'
+            : 'Core destabilization initiated. Shattering the Architect’s archive forever...',
       'architect',
-      4.5,
+      4.8,
     );
-    this.saveGame();
+    this.saveGame('autosave', true);
     this.emitHud();
   }
 
@@ -1011,6 +1471,7 @@ export class LastEchoEngine {
     mesh.position.set(tx, ty, tz);
     this.scene.add(mesh);
     this.activeDecoy = { x: tx, y: ty, z: tz, timer: 11.0, mesh };
+    this.emitEnvironmentalSound('decoy', tx, tz, 19.5, 1.38, 11.0);
     this.audio.playDecoyChime();
     this.spawnBurst(tx, ty, tz, 10);
     this.showSubtitle('Acoustic Decoy', 'Metallic lure deployed — Echo Stalkers will investigate the chime.', 'system', 3.5);
@@ -1033,9 +1494,17 @@ export class LastEchoEngine {
     this.worldFlags.marcusTrust = THREE.MathUtils.clamp(this.worldFlags.marcusTrust + choice.trustDelta, -2, 3);
     if (choice.marksHelped) this.worldFlags.marcusHelped = true;
     if (choice.grantAmmo) this.player.ammo += choice.grantAmmo;
+    if (choice.recruitCompanion) {
+      this.worldFlags.marcusFollowing = true;
+      this.world.marcusTorso.visible = false;
+      this.world.companionMarcus.root.visible = true;
+      this.world.companionMarcus.x = this.player.x - 1.8;
+      this.world.companionMarcus.z = this.player.z + 1.4;
+      this.companionStateLabel = 'Covering Flank';
+    }
     this.audio.playPickup();
     this.showSubtitle(choice.responseSpeaker, choice.responseText, 'npc', 6.5);
-    this.saveGame();
+    this.saveGame('autosave', true);
     this.emitHud();
     return { speaker: choice.responseSpeaker, text: choice.responseText };
   }
@@ -1232,6 +1701,150 @@ export class LastEchoEngine {
       return;
     }
 
+    if (target.kind === 'safehouse_terminal') {
+      this.setModalOpen(true);
+      this.callbacks.onOpenSafehouse();
+      return;
+    }
+
+    if (target.kind === 'past_armory_console') {
+      if (this.worldFlags.pastArmoryOpened) {
+        this.showSubtitle('Armory Bulkhead', 'Already unsealed in the present timeline.', 'system', 2.4);
+        return;
+      }
+      if (this.player.echoMode !== 'memory') {
+        this.showSubtitle(
+          'Past-State Security Lock',
+          'Engage Echo Memory [2] to enter the 2189 security state and override the blocked Armory Bulkhead.',
+          'echo',
+          4.5,
+        );
+        this.emitHud();
+        return;
+      }
+      const outcome = applyPastMemoryAlteration(this.worldFlags, 'armory_door_opened');
+      this.worldFlags = outcome.nextFlags;
+      this.applyWorldFlagsToScene();
+      this.echoPulseFlash = 1.0;
+      this.triggerEchoShockwave(0x5eead4);
+      this.emitEnvironmentalSound('door_slam', -9.9, -8.6, 18, 1.0, 4.2);
+      this.audio.playBlastDoorOpen();
+      this.trauma = Math.min(1, this.trauma + 0.35);
+      this.spawnBurst(-9.9, 1.8, -8.6, 18);
+      this.showSubtitle(outcome.headline, outcome.detail, 'echo', 5.8);
+      this.saveGame('autosave', true);
+      this.emitHud();
+      return;
+    }
+
+    if (target.kind === 'past_bridge_anchor') {
+      if (this.worldFlags.memoryChoice === 'bridge_restored') {
+        this.showSubtitle('Overpass Skybridge', 'The gap is already permanently bridged in the present world.', 'system', 2.6);
+        return;
+      }
+      if (this.player.echoMode !== 'memory') {
+        this.showSubtitle(
+          'Collapsed Overpass Gap',
+          'Engage Echo Memory [2] to view the 2189 bridge blueprint and permanently reconstruct the skybridge.',
+          'echo',
+          4.8,
+        );
+        this.emitHud();
+        return;
+      }
+      this.applyMemoryAlteration('bridge_restored');
+      this.spawnBurst(0, 5.5, -48.5, 26);
+      return;
+    }
+
+    if (target.kind === 'past_power_conduit') {
+      if (this.worldFlags.pastPowerRerouted) {
+        this.showSubtitle('City Power Grid', 'Emergency streetlamps & Safe Points are already powered.', 'system', 2.5);
+        return;
+      }
+      if (this.player.echoMode !== 'memory') {
+        this.showSubtitle(
+          'Dead Power Grid Conduit',
+          'Engage Echo Memory [2] to reroute power in the past and restore present-day plaza streetlamps.',
+          'echo',
+          4.5,
+        );
+        this.emitHud();
+        return;
+      }
+      const outcome = applyPastMemoryAlteration(this.worldFlags, 'power_grid_rerouted');
+      this.worldFlags = outcome.nextFlags;
+      this.applyWorldFlagsToScene();
+      this.echoPulseFlash = 1.0;
+      this.triggerEchoShockwave(0xf59e0b);
+      this.audio.playEchoToggle(true);
+      this.trauma = Math.min(1, this.trauma + 0.3);
+      this.spawnBurst(target.x, target.y, target.z, 20);
+      this.showSubtitle(outcome.headline, outcome.detail, 'echo', 6.0);
+      this.saveGame('autosave', true);
+      this.emitHud();
+      return;
+    }
+
+    if (target.kind === 'tunnel_gate_panel') {
+      if (this.worldFlags.tunnelGateOpened) {
+        this.showSubtitle('Maintenance Tunnel', 'East Plaza bulkhead is already unsealed.', 'system', 2.4);
+        return;
+      }
+      if (
+        this.player.echoMode !== 'projection' &&
+        this.player.echoMode !== 'resonance' &&
+        this.player.echoMode !== 'memory'
+      ) {
+        this.showSubtitle(
+          'Sealed Maintenance Bulkhead',
+          'Past-memory lock active. Engage Echo Memory [2], Resonance [3], or Projection [5] to unseal the underground tunnel.',
+          'echo',
+          4.5,
+        );
+        this.emitHud();
+        return;
+      }
+      const outcome = applyPastMemoryAlteration(this.worldFlags, 'tunnel_seal_released');
+      this.worldFlags = outcome.nextFlags;
+      this.world.tunnelGateCollider.active = false;
+      this.echoPulseFlash = 0.9;
+      this.audio.playBlastDoorOpen();
+      this.triggerHaptic(35);
+      this.trauma = Math.min(1, this.trauma + 0.35);
+      this.showSubtitle(outcome.headline, outcome.detail, 'echo', 5.5);
+      this.saveGame('autosave', true);
+      this.emitHud();
+      return;
+    }
+
+    if (target.kind === 'investigation_clue' && target.clueId && !target.collected) {
+      const clueDef = EVE_INVESTIGATION_CLUES.find((c) => c.id === target.clueId);
+      if (clueDef) {
+        target.collected = true;
+        if (target.mesh) target.mesh.visible = false;
+        if (!this.worldFlags.investigationClues.includes(clueDef.id)) {
+          this.worldFlags.investigationClues = [...this.worldFlags.investigationClues, clueDef.id];
+        }
+        const totalFound = this.worldFlags.investigationClues.length;
+        this.echoPulseFlash = 0.9;
+        this.audio.playEchoToggle(true);
+        this.triggerHaptic(28);
+        this.spawnBurst(target.x, target.y, target.z, 18);
+        this.showSubtitle(
+          `Eve Investigation (${totalFound}/3) · ${clueDef.title}`,
+          totalFound >= 3
+            ? `${clueDef.summary} All 3 clues found — Ending IV (The Unwritten Future) is now unlocked at the Zero-Point Core!`
+            : `${clueDef.summary} Review details on the Safehouse Pinboard or Story Journal [H].`,
+          'echo',
+          7.0,
+        );
+        this.saveGame('autosave', true);
+        this.emitHud();
+      }
+      return;
+    }
+
     if (target.kind === 'weapon_cache' && target.weaponId && !target.collected) {
       target.collected = true;
       if (!this.player.unlockedWeapons.includes(target.weaponId)) {
@@ -1324,16 +1937,28 @@ export class LastEchoEngine {
     }
 
     const wDef = WEAPON_DEFS[this.player.weaponId];
-    const upgradeLvl = this.player.weaponUpgrades[this.player.weaponId] ?? 0;
-    const baseCd = computeWeaponCooldown(wDef.id, upgradeLvl);
+    const statUpgrades = this.player.weaponStatUpgrades[wDef.id] ?? { damage: 0, range: 0, durability: 0 };
+    const upgradeLvl = (this.player.weaponUpgrades[wDef.id] ?? 0) + statUpgrades.damage;
+    const effectiveRange = computeWeaponRange(wDef.id, statUpgrades.range);
+    const maxDurability = computeWeaponMaxDurability(wDef.id, statUpgrades.durability);
+    const curDurability = this.player.weaponDurability[wDef.id] ?? maxDurability;
+    const durabilityRatio = Math.max(0, Math.min(1, curDurability / Math.max(1, maxDurability)));
+    const baseCd = computeWeaponCooldown(wDef.id, this.player.weaponUpgrades[wDef.id] ?? 0);
     this.heavyAttackActive = isHeavy;
+
+    // Deduct minor realistic durability wear on each swing/shot
+    const wear = computeDurabilityWear(wDef.id, statUpgrades.durability, isHeavy);
+    this.player.weaponDurability = {
+      ...this.player.weaponDurability,
+      [wDef.id]: Math.max(5, Math.round((curDurability - wear) * 10) / 10),
+    };
 
     if (wDef.kind === 'ranged') {
       const ammoNeed = isHeavy ? wDef.ammoCost + 1 : wDef.ammoCost;
       if (this.player.ammo < ammoNeed) {
         this.showSubtitle(
           wDef.name,
-          `Requires ${ammoNeed} Pulse Cell${ammoNeed > 1 ? 's' : ''}. Switch weapons [${formatKeyCode(this.settings.keyBindings.weaponNext)}] or craft ammo.`,
+          `Requires ${ammoNeed} Pulse Cell${ammoNeed > 1 ? 's' : ''}. Defeat enemies for ammo drops or switch weapons [${formatKeyCode(this.settings.keyBindings.weaponNext)}].`,
           'system',
           2.8,
         );
@@ -1349,6 +1974,13 @@ export class LastEchoEngine {
       if (isHeavy) this.audio.playHeavySwing();
       if (wDef.id === 'arc_rifle') this.audio.playArcRifleShot();
       else this.audio.playPulseShot();
+      this.triggerHaptic(isHeavy ? 32 : 18);
+
+      // Emit acoustic gunshot signature so nearby enemies switch to Investigate
+      this.weaponNoisePos.x = this.player.x;
+      this.weaponNoisePos.z = this.player.z;
+      this.weaponNoiseTimer = 5.2;
+      this.emitEnvironmentalSound('gunshot', this.player.x, this.player.z, 23.5, 1.25, 5.2);
 
       const origin = this._v1.set(this.player.x, this.player.y + (this.player.crouching ? 1.1 : 1.48), this.player.z);
       const dir = this._v2
@@ -1359,6 +1991,28 @@ export class LastEchoEngine {
         )
         .normalize();
 
+      // Optional Auto-Aim Assist: gently magnetize shot direction onto target within ~11 deg cone
+      if (this.settings.autoAim) {
+        let bestDot = 0.978;
+        let aimTarget: THREE.Vector3 | null = null;
+        for (const enemy of this.world.enemies) {
+          if (enemy.state === 'ko') continue;
+          const ex = enemy.x - origin.x;
+          const ey = enemy.y + (enemy.kind === 'watcher' ? 2.6 : enemy.kind === 'guardian' ? 1.7 : 1.15) - origin.y;
+          const ez = enemy.z - origin.z;
+          const d = Math.hypot(ex, ey, ez);
+          if (d < 0.8 || d > effectiveRange) continue;
+          const dot = (ex * dir.x + ey * dir.y + ez * dir.z) / d;
+          if (dot > bestDot) {
+            bestDot = dot;
+            aimTarget = new THREE.Vector3(ex / d, ey / d, ez / d);
+          }
+        }
+        if (aimTarget) {
+          dir.lerp(aimTarget, 0.72).normalize();
+        }
+      }
+
       // Trigger brief muzzle flash light ahead of player
       this.muzzleLight.position.copy(origin).addScaledVector(dir, 0.75);
       this.muzzleLight.color.setHex(isHeavy ? 0x5eead4 : wDef.id === 'arc_rifle' ? 0x38bdf8 : 0xffcf77);
@@ -1366,7 +2020,7 @@ export class LastEchoEngine {
       this.muzzleFlashTimer = 0.075;
 
       let hitEnemy = null as WorldEnemy | null;
-      let bestDist = wDef.range;
+      let bestDist = effectiveRange;
       for (const enemy of this.world.enemies) {
         if (enemy.state === 'ko') continue;
         const ex = enemy.x - origin.x;
@@ -1393,8 +2047,24 @@ export class LastEchoEngine {
       this.tracerLine.visible = true;
       this.tracerTimer = isHeavy || wDef.id === 'arc_rifle' ? 0.13 : 0.085;
 
+      // Apply real physics impulse to any dynamic crate/barrel along the shot ray
+      for (const prop of this.physics.getAllProps()) {
+        const px = prop.body.position.x - origin.x;
+        const py = prop.body.position.y - origin.y;
+        const pz = prop.body.position.z - origin.z;
+        const proj = px * dir.x + py * dir.y + pz * dir.z;
+        if (proj > 0.4 && proj < Math.min(bestDist, 24)) {
+          const perpSq = px * px + py * py + pz * pz - proj * proj;
+          if (perpSq < 0.85) {
+            this.physics.applyImpulse(prop.id, dir.x * 58, 16, dir.z * 58);
+            this.spawnBurst(prop.body.position.x, prop.body.position.y, prop.body.position.z, 8);
+            break;
+          }
+        }
+      }
+
       if (hitEnemy) {
-        const dmg = computeWeaponDamage(wDef.id, hitEnemy.kind, upgradeLvl, isHeavy);
+        const dmg = computeWeaponDamage(wDef.id, hitEnemy.kind, upgradeLvl, isHeavy, durabilityRatio);
         this.damageEnemy(hitEnemy, dmg, dir.x, dir.z, isHeavy);
       } else {
         this.spawnBurst(endPoint.x, endPoint.y, endPoint.z, isHeavy || wDef.id === 'arc_rifle' ? 12 : 6);
@@ -1412,8 +2082,19 @@ export class LastEchoEngine {
       const arcMat = this.playerRig.slashArcMesh.material as THREE.MeshBasicMaterial;
       arcMat.color.setHex(isHeavy ? 0xe09f3e : wDef.id === 'plasma_blade' ? 0x5eead4 : 0xe2e8f0);
 
-      const strikeReach = isHeavy ? wDef.range + 0.85 : wDef.range;
+      const strikeReach = isHeavy ? effectiveRange + 0.85 : effectiveRange;
       const dotThreshold = isHeavy ? -0.15 : 0.2;
+
+      // Launch nearby physics crates/barrels ahead of melee swing!
+      this.physics.pushNearbyProps(
+        this.player.x + fx * 1.5,
+        this.player.y + 0.8,
+        this.player.z + fz * 1.5,
+        strikeReach + 0.6,
+        isHeavy ? 88 : 54,
+        fx,
+        fz,
+      );
 
       for (const enemy of this.world.enemies) {
         if (enemy.state === 'ko') continue;
@@ -1423,16 +2104,25 @@ export class LastEchoEngine {
         if (dist <= strikeReach) {
           const dot = (dx * fx + dz * fz) / Math.max(0.001, dist);
           if (dot > dotThreshold) {
-            const dmg = computeWeaponDamage(wDef.id, enemy.kind, upgradeLvl, isHeavy);
+            const dmg = computeWeaponDamage(wDef.id, enemy.kind, upgradeLvl, isHeavy, durabilityRatio);
             this.damageEnemy(enemy, dmg, fx, fz, isHeavy);
             hitAny = true;
           }
         }
       }
-      if (isHeavy) this.audio.playHeavySwing();
-      else if (wDef.id === 'plasma_blade') this.audio.playPlasmaSlash(hitAny);
-      else this.audio.playMeleeSwing(hitAny);
+      if (isHeavy) {
+        this.audio.playHeavySwing();
+        this.weaponNoisePos.x = this.player.x;
+        this.weaponNoisePos.z = this.player.z;
+        this.weaponNoiseTimer = 3.5;
+        this.emitEnvironmentalSound('gunshot', this.player.x, this.player.z, 15.0, 0.85, 3.5);
+      } else if (wDef.id === 'plasma_blade') {
+        this.audio.playPlasmaSlash(hitAny);
+      } else {
+        this.audio.playMeleeSwing(hitAny);
+      }
       if (hitAny) {
+        this.triggerHaptic(isHeavy ? 40 : 22);
         this.trauma = Math.min(1, this.trauma + (isHeavy ? 0.48 : 0.34));
       }
     }
@@ -1464,15 +2154,15 @@ export class LastEchoEngine {
 
     enemy.hp = Math.max(0, enemy.hp - effectiveDmg);
     enemy.hitFlashTimer = 0.08;
-    this.hitstopTimer = enemy.hp <= 0 ? 0.065 : isHeavy ? 0.055 : 0.04;
+    this.hitstopTimer = enemy.hp <= 0 ? 0.068 : isHeavy ? 0.055 : 0.042;
 
     if (isHeavy && enemy.hp > 0 && enemy.kind !== 'guardian') {
       enemy.state = 'stunned';
-      enemy.stunTimer = 1.25;
+      enemy.stunTimer = 1.45;
     }
 
     // Knockback impulse (reduced for heavy Spire Guardian boss)
-    const kbScale = enemy.kind === 'guardian' ? 0.3 : isHeavy ? 1.35 : 0.85;
+    const kbScale = enemy.kind === 'guardian' ? 0.3 : isHeavy ? 1.45 : 0.9;
     const pushed = resolveCircleAabbCollisions(
       enemy.x + dirX * kbScale,
       enemy.z + dirZ * kbScale,
@@ -1483,34 +2173,55 @@ export class LastEchoEngine {
     enemy.z = pushed.z;
     enemy.y = groundHeightAt(enemy.x, enemy.z);
 
-    this.spawnBurst(enemy.x, enemy.y + 1.2, enemy.z, enemy.hp <= 0 ? 22 : 12);
+    this.spawnBurst(enemy.x, enemy.y + 1.2, enemy.z, enemy.hp <= 0 ? 24 : 12);
 
     if (enemy.hp <= 0) {
       enemy.state = 'ko';
       enemy.koProgress = 0;
       if (enemy.bossShieldMesh) enemy.bossShieldMesh.visible = false;
       this.worldFlags.enemiesDefeated += 1;
+
+      // Award Combat Points, Pulse Cells Ammo & Weapon/Material Drops on kill!
+      const reward = computeEnemyKillReward(enemy.kind, this.player.unlockedWeapons);
+      this.player.combatPoints += reward.points;
+      this.player.ammo += reward.ammo;
+      let extraText = '';
+      if (reward.unlockWeapon && !this.player.unlockedWeapons.includes(reward.unlockWeapon)) {
+        this.player.unlockedWeapons = [...this.player.unlockedWeapons, reward.unlockWeapon];
+        extraText = ` · Unlocked ${WEAPON_DEFS[reward.unlockWeapon].name}!`;
+      } else if (reward.bonusItem) {
+        const added = addInventoryItem(this.inventory, reward.bonusItem, 1, this.backpackCapacity);
+        if (added.added > 0) {
+          this.inventory = added.next;
+        }
+      }
+      this.audio.playPickup();
+
       if (enemy.kind === 'guardian') {
         this.worldFlags.bossDefeated = true;
         this.audio.playShieldShatter();
         this.showSubtitle(
           'Spire Guardian Defeated',
-          'Signal jammer down! Activate the Broadcast Spire Radio Transmitter [E] to unlock Act 2.',
+          `+${reward.points} CP & +${reward.ammo} Pulse Cells${extraText} · Activate the Broadcast Spire Radio [E]!`,
           'echo',
-          5.5,
+          6.0,
         );
-        this.saveGame();
+        this.saveGame('autosave', true);
       } else {
         this.showSubtitle(
-          'Threat Neutralized',
-          `${ENEMY_ARCHETYPES[enemy.kind].name} dispersed.`,
-          'system',
-          2.6,
+          `${ENEMY_ARCHETYPES[enemy.kind].name} Defeated`,
+          `+${reward.points} Combat Points · +${reward.ammo} Pulse Cells${extraText} · Upgrade weapons in Bag [Tab]`,
+          'echo',
+          3.8,
         );
       }
       this.emitHud();
     } else if (enemy.state === 'patrol' || enemy.state === 'investigate') {
       enemy.state = 'chase';
+      enemy.lastKnownX = this.player.x;
+      enemy.lastKnownZ = this.player.z;
+      enemy.hasLastKnownPos = true;
+      enemy.searchTimer = 7.0;
     }
   }
 
@@ -1538,10 +2249,14 @@ export class LastEchoEngine {
     this.world.traceFootprints.visible = mode === 'trace';
     this.world.anyaGhost.visible = mode === 'memory' || mode === 'resonance';
     this.world.eveGhost.visible = mode === 'memory';
+    this.world.pastBridgeGhost.visible =
+      mode === 'memory' && this.worldFlags.memoryChoice !== 'bridge_restored';
     for (const fm of this.world.fractureMeshes) {
       const matchingInteract = this.world.interactables.find((it) => it.mesh === fm);
       fm.visible = mode === 'fracture' && !(matchingInteract?.collected ?? false);
     }
+
+    this.world.echoProjectionRamp.visible = this.projectionTimer > 0;
 
     const gMat = this.playerRig.echoGauntletCore.material as THREE.MeshStandardMaterial;
     const fpMat = this.fpRig.echoGauntletCore.material as THREE.MeshStandardMaterial;
@@ -1553,8 +2268,10 @@ export class LastEchoEngine {
           : mode === 'memory'
             ? 0x38bdf8
             : mode === 'resonance'
-              ? 0x34d399
-              : 0xf59e0b;
+              ? 0xe09f3e
+              : mode === 'projection'
+                ? 0x2dd4bf
+                : 0xa78bfa;
     const intensity = mode === 'off' ? 0.55 : 1.9;
     gMat.emissive.setHex(hex);
     gMat.emissiveIntensity = intensity;
@@ -1647,6 +2364,11 @@ export class LastEchoEngine {
       return;
     }
 
+    if (code === 'KeyU' && this.phase === 'playing' && !this.modalOpen) {
+      this.callbacks.onToggleMinimalHud();
+      return;
+    }
+
     if (this.phase !== 'playing' || this.modalOpen) return;
 
     const alreadyHeld = this.keysHeld.has(code);
@@ -1670,6 +2392,8 @@ export class LastEchoEngine {
       this.setEchoMode('resonance');
     } else if (code === 'Digit4' && !alreadyHeld) {
       this.setEchoMode('fracture');
+    } else if (code === 'Digit5' && !alreadyHeld) {
+      this.setEchoMode('projection');
     } else if (code === kb.interact && !alreadyHeld) {
       this.triggerInteract();
     } else if ((code === kb.crouch || code === 'ControlLeft') && !alreadyHeld) {
@@ -1766,6 +2490,10 @@ export class LastEchoEngine {
     if (document.hidden) {
       this.keysHeld.clear();
       this.draggingLook = false;
+      this.audio.setPaused(true);
+    } else if (this.phase === 'playing') {
+      this.lastTimeMs = performance.now();
+      this.audio.setPaused(false);
     }
   };
 
@@ -1811,8 +2539,27 @@ export class LastEchoEngine {
   private tick = (): void => {
     if (this.disposed) return;
     const now = performance.now();
-    const rawDt = Math.min(Math.max((now - this.lastTimeMs) / 1000, 0.001), 0.16);
+    const frameMs = now - this.lastTimeMs;
+    const rawDt = Math.min(Math.max(frameMs / 1000, 0.001), 0.16);
     this.lastTimeMs = now;
+
+    // Gentle Adaptive Resolution Scaling on real GPUs to keep framerate smooth on mobile/laptops
+    if (!this.isSoftwareGl && this.phase === 'playing' && frameMs > 4 && frameMs < 200) {
+      this.frameTimeAccum += frameMs;
+      this.frameCountAccum += 1;
+      if (this.frameCountAccum >= 45) {
+        const avgMs = this.frameTimeAccum / this.frameCountAccum;
+        this.frameTimeAccum = 0;
+        this.frameCountAccum = 0;
+        if (avgMs > 34 && this.adaptiveDprFactor > 0.72) {
+          this.adaptiveDprFactor = Math.max(0.72, this.adaptiveDprFactor - 0.12);
+          this.applyQualityPreset(this.settings.quality);
+        } else if (avgMs < 20 && this.adaptiveDprFactor < 1.0) {
+          this.adaptiveDprFactor = Math.min(1.0, this.adaptiveDprFactor + 0.08);
+          this.applyQualityPreset(this.settings.quality);
+        }
+      }
+    }
 
     // Sub-step physics at <= 0.05s increments so software WebGL keeps real-time movement speed without tunneling
     const steps = Math.max(1, Math.ceil(rawDt / 0.05));
@@ -1927,7 +2674,7 @@ export class LastEchoEngine {
       this.subtitle = null;
     }
 
-    // Smoothly slide Sector 07 blast doors & Act 2 Spire Vault Gate open once unlocked
+    // Smoothly slide Sector 07 blast doors, Act 2 Vault Gate & Maintenance Tunnel bulkhead open
     if (this.worldFlags.blastDoorUnlocked && this.doorOpenProgress < 1) {
       this.doorOpenProgress = Math.min(1, this.doorOpenProgress + dt * 0.72);
       this.world.blastDoorLeft.position.x = -1.22 - this.doorOpenProgress * 2.15;
@@ -1937,6 +2684,31 @@ export class LastEchoEngine {
       this.vaultGateOpenProgress = Math.min(1, this.vaultGateOpenProgress + dt * 0.65);
       this.world.vaultGateLeft.position.x = -1.05 - this.vaultGateOpenProgress * 1.95;
       this.world.vaultGateRight.position.x = 1.05 + this.vaultGateOpenProgress * 1.95;
+    }
+    if (this.worldFlags.tunnelGateOpened && this.tunnelGateOpenProgress < 1) {
+      this.tunnelGateOpenProgress = Math.min(1, this.tunnelGateOpenProgress + dt * 0.7);
+      this.world.tunnelGateDoor.position.y = 3.55 + this.tunnelGateOpenProgress * 3.8;
+    }
+
+    // Echo Projection [5] hard-light ramp decay timer
+    if (this.projectionTimer > 0) {
+      this.projectionTimer = Math.max(0, this.projectionTimer - dt);
+      if (this.projectionTimer <= 0) {
+        this.world.echoProjectionRamp.visible = false;
+        if (this.player.echoMode === 'projection') {
+          this.player.echoMode = 'off';
+          this.updateEchoVisualLayer();
+        }
+      }
+    }
+
+    // Weapon noise & world event banner timers
+    if (this.weaponNoiseTimer > 0) {
+      this.weaponNoiseTimer = Math.max(0, this.weaponNoiseTimer - dt);
+    }
+    if (this.worldEventBannerTimer > 0) {
+      this.worldEventBannerTimer = Math.max(0, this.worldEventBannerTimer - dt);
+      if (this.worldEventBannerTimer <= 0) this.worldEventBanner = null;
     }
 
     // Ending cinematic camera sweep around the Zero-Point Consciousness Core
@@ -1971,15 +2743,83 @@ export class LastEchoEngine {
       }
     }
 
+    if (this.damageIframes > 0) this.damageIframes = Math.max(0, this.damageIframes - dt);
+    if (this.physicsNoiseTimer > 0) this.physicsNoiseTimer = Math.max(0, this.physicsNoiseTimer - dt);
+    if (this.footstepNoiseTimer > 0) this.footstepNoiseTimer = Math.max(0, this.footstepNoiseTimer - dt);
+    if (this.soundEvents.length > 0) {
+      for (let i = this.soundEvents.length - 1; i >= 0; i--) {
+        this.soundEvents[i].remaining -= dt;
+        if (this.soundEvents[i].remaining <= 0) {
+          this.soundEvents.splice(i, 1);
+        }
+      }
+    }
+
+    // Step real-time cannon-es rigid-body physics & capture acoustic impact sounds for Enemy AI
+    const physSounds = this.physics.step(dt, (px, pz) => groundHeightAt(px, pz));
+    if (physSounds.length > 0) {
+      const loudest = physSounds[0];
+      this.physicsNoisePos.x = loudest.x;
+      this.physicsNoisePos.z = loudest.z;
+      this.physicsNoiseTimer = 4.6;
+      this.emitEnvironmentalSound(
+        'physics_impact',
+        loudest.x,
+        loudest.z,
+        15.5 + Math.min(6, loudest.intensity * 0.7),
+        0.95,
+        4.6,
+      );
+      this.audio.playBlockThud();
+    }
+
+    // Animate Safe Point sanctuary rings gently
+    for (let i = 0; i < this.world.safePointRings.length; i++) {
+      const ring = this.world.safePointRings[i];
+      ring.rotation.z += dt * 0.45;
+    }
+
     const gpInput = this.pollGamepad(dt);
     if (!this.modalOpen) {
       this.updatePlayerMovement(dt, gpInput.moveX, gpInput.moveY);
+    } else {
+      this.playerVelocity.x = 0;
+      this.playerVelocity.z = 0;
     }
+
+    // Evaluate Stealth Cover Hiding & Safe Point Sanctuary healing
+    const stealthEval = evaluateStealthStatus({
+      x: this.player.x,
+      z: this.player.z,
+      crouching: this.player.crouching,
+      coverBoxes: this.world.coverBoxes,
+    });
+    this.stealthStatus = stealthEval.status;
+    this.activeSafePointName = stealthEval.safePoint ? stealthEval.safePoint.name : null;
+    if (stealthEval.safePoint && this.survival.health < this.survival.maxHealth) {
+      const gridBoost = this.worldFlags.pastPowerRerouted ? 1.35 : 1.0;
+      this.survival.health = Math.min(
+        this.survival.maxHealth,
+        this.survival.health + stealthEval.safePoint.healPerSec * gridBoost * dt,
+      );
+    }
+
     this.updateEnemies(dt);
+    this.updateCompanionMarcus(dt);
+    this.updateDynamicWorldEvents(dt);
     this.updateWeatherAndRain(dt);
     this.updateAtmosphereAndAudio(dt);
     this.updateNearestInteractable();
     this.updateCamera(dt);
+
+    // Movement & camera view-frustum spatial streaming / culling for PC & mobile load reduction
+    this.streamer.update({
+      camera: this.camera,
+      playerPos: { x: this.player.x, y: this.player.y, z: this.player.z },
+      playerVelocity: this.playerVelocity,
+      currentRegion: this.region,
+      quality: this.settings.quality,
+    });
 
     // Throttled HUD snapshot push (~10Hz)
     this.hudThrottleAccum += dt;
@@ -2062,12 +2902,25 @@ export class LastEchoEngine {
 
     if (this.dashCooldown > 0) this.dashCooldown = Math.max(0, this.dashCooldown - dt);
 
-    let moveX = 0;
-    let moveZ = 0;
+    // Compute smooth yaw angular velocity for natural turning lean & head anticipation
+    const rawYawDelta = Math.atan2(
+      Math.sin(this.player.yaw - this.prevPlayerYaw),
+      Math.cos(this.player.yaw - this.prevPlayerYaw),
+    );
+    const instantTurnRate = THREE.MathUtils.clamp(rawYawDelta / Math.max(0.008, dt), -4.5, 4.5);
+    this.playerTurnRate += (instantTurnRate - this.playerTurnRate) * (1 - Math.exp(-12 * dt));
+    this.prevPlayerYaw = this.player.yaw;
+    this.lastStrafeNorm += (strafeIn - this.lastStrafeNorm) * (1 - Math.exp(-12 * dt));
+
+    // Weighted horizontal momentum (physically grounded acceleration & athletic braking)
+    let desiredVx = 0;
+    let desiredVz = 0;
     if (this.dashTimer > 0) {
       this.dashTimer = Math.max(0, this.dashTimer - dt);
-      moveX = this.dashDirX * 14.5 * dt;
-      moveZ = this.dashDirZ * 14.5 * dt;
+      desiredVx = this.dashDirX * 14.5;
+      desiredVz = this.dashDirZ * 14.5;
+      this.moveVelX = desiredVx;
+      this.moveVelZ = desiredVz;
     } else if (moving) {
       const baseSpeed = this.blocking ? 2.6 : this.player.crouching ? 3.1 : wantsSprint ? 7.9 : 5.4;
       const len = Math.hypot(forwardIn, strafeIn);
@@ -2075,9 +2928,25 @@ export class LastEchoEngine {
       const ns = strafeIn / len;
       const sinY = Math.sin(this.player.yaw);
       const cosY = Math.cos(this.player.yaw);
-      moveX = (-sinY * nf + cosY * ns) * baseSpeed * dt;
-      moveZ = (-cosY * nf - sinY * ns) * baseSpeed * dt;
+      desiredVx = (-sinY * nf + cosY * ns) * baseSpeed;
+      desiredVz = (-cosY * nf - sinY * ns) * baseSpeed;
+      const accelRate = this.grounded ? 15.5 : 6.0;
+      const accelAlpha = 1 - Math.exp(-accelRate * dt);
+      this.moveVelX += (desiredVx - this.moveVelX) * accelAlpha;
+      this.moveVelZ += (desiredVz - this.moveVelZ) * accelAlpha;
+    } else {
+      const brakeRate = this.grounded ? 13.5 : 3.5;
+      const brakeAlpha = 1 - Math.exp(-brakeRate * dt);
+      this.moveVelX += (0 - this.moveVelX) * brakeAlpha;
+      this.moveVelZ += (0 - this.moveVelZ) * brakeAlpha;
+      if (Math.hypot(this.moveVelX, this.moveVelZ) < 0.04) {
+        this.moveVelX = 0;
+        this.moveVelZ = 0;
+      }
     }
+
+    const moveX = this.moveVelX * dt;
+    const moveZ = this.moveVelZ * dt;
 
     if (Math.abs(moveX) > 1e-5 || Math.abs(moveZ) > 1e-5) {
       let nextX = THREE.MathUtils.clamp(this.player.x + moveX, -36, 36);
@@ -2088,21 +2957,40 @@ export class LastEchoEngine {
       nextZ = resolved.z;
 
       const stepDist = Math.hypot(nextX - this.player.x, nextZ - this.player.z);
+      this.playerVelocity.x = (nextX - this.player.x) / Math.max(0.004, dt);
+      this.playerVelocity.z = (nextZ - this.player.z) / Math.max(0.004, dt);
       this.walkDist += stepDist;
       this.footstepAccum += stepDist;
       if (this.grounded && this.dashTimer <= 0 && this.footstepAccum >= (wantsSprint ? 1.75 : 1.45)) {
         this.footstepAccum = 0;
         this.audio.playFootstep(this.region === 'forgotten_city', this.player.crouching);
+        if (wantsSprint && !this.player.crouching) {
+          this.footstepNoisePos.x = nextX;
+          this.footstepNoisePos.z = nextZ;
+          this.footstepNoiseTimer = 2.4;
+          this.emitEnvironmentalSound('footstep', nextX, nextZ, 12.5, 0.65, 2.2);
+        }
+      }
+
+      // Gently push dynamic physics crates/barrels when walking into them
+      if (stepDist > 0.004) {
+        const vxNorm = (nextX - this.player.x) / stepDist;
+        const vzNorm = (nextZ - this.player.z) / stepDist;
+        this.physics.pushNearbyProps(nextX, this.player.y + 0.55, nextZ, 0.95, wantsSprint ? 15 : 8, vxNorm, vzNorm);
       }
 
       this.player.x = nextX;
       this.player.z = nextZ;
+    } else {
+      this.playerVelocity.x = 0;
+      this.playerVelocity.z = 0;
     }
 
-    // Jump with coyote time & input buffer + elevated balconies/skybridge/vault support
+    // Jump with coyote time & input buffer + elevated balconies/skybridge/Echo Projection ramp/vault support
     const floorY = groundHeightAt(this.player.x, this.player.z, {
       currentY: this.player.y,
       bridgeRestored: this.worldFlags.memoryChoice === 'bridge_restored',
+      projectionActive: this.projectionTimer > 0,
     });
     if (this.grounded) {
       this.coyoteTimer = 0.1;
@@ -2135,20 +3023,59 @@ export class LastEchoEngine {
     }
     this.landingDip = Math.max(0, this.landingDip - dt * 0.9);
 
-    // Region detection (Sector 07 Lab -> Forgotten City -> Act 2 Echo Core Vault)
+    // Region detection (Sector 07 Lab -> Forgotten City / Safehouse / Tunnel -> Act 2 Echo Core Vault)
+    const inSafehouse =
+      this.player.x >= -19.5 &&
+      this.player.x <= -11.5 &&
+      this.player.z >= -68.5 &&
+      this.player.z <= -58.5 &&
+      this.player.y < 4.5;
+    const inTunnel =
+      this.player.x >= 13.5 &&
+      this.player.x <= 24.5 &&
+      this.player.z >= -73.0 &&
+      this.player.z <= -54.0 &&
+      this.player.y < 3.6;
+
     const nextRegion: RegionId =
-      this.player.z < -85.0 ? 'echo_vault' : this.player.z < -25.5 ? 'forgotten_city' : 'facility';
+      this.player.z < -85.0
+        ? 'echo_vault'
+        : inSafehouse
+          ? 'safehouse'
+          : inTunnel
+            ? 'underground_tunnel'
+            : this.player.z < -25.5
+              ? 'forgotten_city'
+              : 'facility';
+
     if (nextRegion !== this.region) {
+      const prevRegion = this.region;
       this.region = nextRegion;
       this.syncBodyState();
-      if (nextRegion === 'forgotten_city') {
+      if (nextRegion === 'forgotten_city' && prevRegion === 'facility') {
         this.showSubtitle(
           'The Forgotten City · 2189',
-          'Overgrown ruins stretch toward the Broadcast Spire. Watch for the Spire Guardian and climb ladders for high ground.',
+          'Overgrown ruins stretch toward the Broadcast Spire. Explore the West Safehouse, East Tunnel, or meet Marcus.',
           'system',
           5.5,
         );
-        this.saveGame();
+        this.saveGame('autosave', true);
+      } else if (nextRegion === 'safehouse') {
+        this.showSubtitle(
+          'Old Relay Safehouse',
+          this.worldFlags.safehouseRepaired
+            ? 'Sanctuary online — fast Echo recharge, Equipment Stash, and Echo Calibration available.'
+            : 'Sheltered interior. Access the Safehouse Terminal [E] to repair power or stash gear.',
+          'echo',
+          4.2,
+        );
+      } else if (nextRegion === 'underground_tunnel') {
+        this.showSubtitle(
+          'East Maintenance Tunnel',
+          'Sub-level Echo conduits hum with backward temporal leaks. Search for Dr. Anya’s log and Eve evidence.',
+          'echo',
+          4.5,
+        );
       } else if (nextRegion === 'echo_vault') {
         this.showSubtitle(
           'Act 2 · The Echo Core Vault',
@@ -2156,7 +3083,7 @@ export class LastEchoEngine {
           'architect',
           6.0,
         );
-        this.saveGame();
+        this.saveGame('autosave', true);
       }
       this.emitHud();
     }
@@ -2192,6 +3119,19 @@ export class LastEchoEngine {
     if (this.fpRig.root.visible) {
       this.updateFirstPersonViewmodel(dt, moving || this.dashTimer > 0, wantsSprint, timeSec);
     }
+
+    // Update dynamic hero rim/accent light behind & above Subject 07 for realistic armor/fabric highlights
+    const rimSin = Math.sin(this.player.yaw);
+    const rimCos = Math.cos(this.player.yaw);
+    this.heroRimLight.position.set(
+      this.player.x + rimSin * 1.45 + rimCos * 0.75,
+      this.player.y + (this.player.crouching ? 1.75 : 2.3),
+      this.player.z + rimCos * 1.45 - rimSin * 0.75,
+    );
+    this.heroRimLight.color.setHex(
+      this.player.echoMode !== 'off' ? 0x5eead4 : this.region === 'forgotten_city' ? 0xf2a979 : 0x7cc4e8,
+    );
+    this.heroRimLight.intensity = this.player.cameraMode === 'third' ? 2.2 : 0.7;
 
     // Update dynamic flashlight position & aim direction
     if (this.player.flashlightOn) {
@@ -2265,136 +3205,145 @@ export class LastEchoEngine {
   }
 
   /**
-   * Articulated realistic human animation controller:
-   * breathing, stride hip/knee/elbow flexion, torso counter-twist, sprint lean,
-   * crouch compression, airborne jump tuck, and weapon-specific combat stances.
+   * Physically grounded articulated human animation controller driven by LocomotionSolver
+   * (matching `/rust_core/src/locomotion.rs`): weighted stride bounce, hip roll/yaw,
+   * turn/strafe banking, hip/knee/ankle flexion, raised block guard, and melee/ranged stances.
    */
-  private updateHumanAnimation(dt: number, moving: boolean, sprinting: boolean, timeSec: number): void {
+  private updateHumanAnimation(dt: number, _moving: boolean, sprinting: boolean, timeSec: number): void {
     const rig = this.playerRig;
-    const damp = Math.min(1, dt * 14);
-    const crouch = this.player.crouching;
-    const dashing = this.dashTimer > 0;
-    const stridePhase = this.walkDist * (sprinting ? 3.55 : 3.25);
-
-    // 1. Pelvis vertical motion (crouch, landing dip, natural double-frequency walk bounce)
-    const walkBob = moving && this.grounded ? Math.abs(Math.sin(stridePhase)) * (sprinting ? 0.065 : 0.038) : 0;
-    const targetPelvisY = (crouch ? 0.72 : 0.92) + walkBob - this.landingDip;
-    rig.pelvis.position.y += (targetPelvisY - rig.pelvis.position.y) * damp;
-
-    // 2. Spine / Torso breathing, sprint forward lean & natural shoulder counter-twist
-    const breath = Math.sin(timeSec * 2.2) * 0.014;
-    rig.torso.position.y = 0.09 + breath;
-    const targetTorsoLean = dashing ? -0.34 : crouch ? -0.26 : sprinting ? -0.18 : moving ? -0.06 : 0;
-    const targetTorsoTwist = moving && this.grounded ? Math.sin(stridePhase) * (sprinting ? 0.14 : 0.08) : 0;
-    rig.torso.rotation.x += (targetTorsoLean - rig.torso.rotation.x) * damp;
-    rig.torso.rotation.y += (targetTorsoTwist - rig.torso.rotation.y) * damp;
-
-    // Subtle natural head micro-scan while idle, stabilized while moving
-    const targetHeadYaw = moving ? -targetTorsoTwist * 0.65 : Math.sin(timeSec * 0.75) * 0.1;
-    const targetHeadPitch = THREE.MathUtils.clamp(this.player.pitch * 0.45, -0.32, 0.32);
-    rig.headGroup.rotation.y += (targetHeadYaw - rig.headGroup.rotation.y) * damp;
-    rig.headGroup.rotation.x += (targetHeadPitch - rig.headGroup.rotation.x) * damp;
-
-    // 3. Articulated Legs (Hip swing + natural knee bend during stride/crouch/jump)
-    let lHipX = 0;
-    let rHipX = 0;
-    let lKneeX = 0;
-    let rKneeX = 0;
-
-    if (!this.grounded) {
-      // Athletic mid-air jump tuck
-      lHipX = 0.48;
-      lKneeX = -0.85;
-      rHipX = -0.22;
-      rKneeX = -0.55;
-    } else if (moving) {
-      const amp = sprinting ? 0.74 : crouch ? 0.42 : 0.54;
-      const sL = Math.sin(stridePhase);
-      const sR = -sL;
-      const baseCrouchHip = crouch ? 0.34 : 0;
-      const baseCrouchKnee = crouch ? -0.64 : 0;
-
-      lHipX = baseCrouchHip + sL * amp;
-      rHipX = baseCrouchHip + sR * amp;
-      // Knees flex naturally backward as the trailing foot lifts & swings forward
-      lKneeX = baseCrouchKnee - Math.max(0, -Math.cos(stridePhase)) * (sprinting ? 0.95 : 0.62) - 0.08;
-      rKneeX = baseCrouchKnee - Math.max(0, Math.cos(stridePhase)) * (sprinting ? 0.95 : 0.62) - 0.08;
-    } else if (crouch) {
-      lHipX = 0.42;
-      rHipX = 0.35;
-      lKneeX = -0.78;
-      rKneeX = -0.72;
-    } else {
-      // Relaxed grounded stance
-      lHipX = 0.04;
-      rHipX = -0.04;
-      lKneeX = -0.08;
-      rKneeX = -0.06;
-    }
-
-    rig.leftHip.rotation.x += (lHipX - rig.leftHip.rotation.x) * damp;
-    rig.rightHip.rotation.x += (rHipX - rig.rightHip.rotation.x) * damp;
-    rig.leftKnee.rotation.x += (lKneeX - rig.leftKnee.rotation.x) * damp;
-    rig.rightKnee.rotation.x += (rKneeX - rig.rightKnee.rotation.x) * damp;
-
-    // 4. Articulated Arms (Natural counter-swing + weapon stances + melee slash arc)
-    const armSwing = moving && this.grounded ? Math.sin(stridePhase) * (sprinting ? 0.65 : 0.42) : 0;
+    const damp = 1 - Math.exp(-15 * dt);
     const wDef = WEAPON_DEFS[this.player.weaponId];
     const swingRatio = this.attackSwingTimer > 0 ? this.attackSwingTimer / Math.max(0.01, this.attackSwingMax) : 0;
+    const speedMag = Math.hypot(this.playerVelocity.x, this.playerVelocity.z);
 
-    let lShoulderX = -armSwing;
-    let lShoulderZ = 0.06;
-    let lElbowX = sprinting ? 0.92 : moving ? 0.48 : 0.22;
+    const pose = solveHumanLocomotion({
+      speedNorm: speedMag / 5.4,
+      strafeNorm: this.lastStrafeNorm,
+      turnRate: this.playerTurnRate,
+      stridePhase: this.walkDist * (sprinting ? 3.55 : 3.25),
+      timeSec,
+      grounded: this.grounded,
+      crouching: this.player.crouching,
+      sprinting,
+      dashing: this.dashTimer > 0,
+      blocking: this.blocking,
+      landingDip: this.landingDip,
+      pitch: this.player.pitch,
+      weaponId: this.player.weaponId,
+      weaponKind: wDef.kind,
+      swingRatio,
+      heavyAttack: this.heavyAttackActive,
+    });
 
-    let rShoulderX = armSwing;
-    let rShoulderZ = -0.06;
-    let rElbowX = sprinting ? 0.85 : moving ? 0.45 : 0.28;
+    // Pelvis center-of-mass bounce, hip sway & banking lean
+    rig.pelvis.position.y += (pose.pelvisY - rig.pelvis.position.y) * damp;
+    rig.pelvis.rotation.z += (pose.pelvisRoll - rig.pelvis.rotation.z) * damp;
+    rig.pelvis.rotation.y += (pose.pelvisYaw - rig.pelvis.rotation.y) * damp;
 
-    if (wDef.kind === 'ranged') {
-      // Aiming stance with recoil kick
-      const recoil = swingRatio > 0 ? Math.sin(swingRatio * Math.PI) * (wDef.id === 'arc_rifle' ? 0.38 : 0.24) : 0;
-      rShoulderX = 1.28 + recoil;
-      rElbowX = 0.22;
-      if (wDef.id === 'arc_rifle') {
-        // Two-handed rifle grip support
-        lShoulderX = 1.15 + recoil * 0.7;
-        lShoulderZ = -0.34;
-        lElbowX = 0.72;
-      }
-    } else {
-      // Melee ready stance + sweeping diagonal slash
-      if (swingRatio > 0) {
-        const sweep = Math.sin(swingRatio * Math.PI);
-        rShoulderX = 1.45 * sweep - 0.35;
-        rShoulderZ = -0.32 * (1 - swingRatio);
-        rElbowX = 0.55 + sweep * 0.45;
-      } else if (wDef.id === 'plasma_blade') {
-        rShoulderX = 0.32 + armSwing * 0.5;
-        rElbowX = 0.58;
-      }
-    }
+    // Spine breathing, athletic lean, banking & strike torque
+    rig.torso.position.y += (pose.torsoY - rig.torso.position.y) * damp;
+    rig.torso.rotation.x += (pose.torsoPitch - rig.torso.rotation.x) * damp;
+    rig.torso.rotation.y += (pose.torsoYaw - rig.torso.rotation.y) * damp;
+    rig.torso.rotation.z += (pose.torsoRoll - rig.torso.rotation.z) * damp;
 
-    rig.leftShoulder.rotation.x += (lShoulderX - rig.leftShoulder.rotation.x) * damp;
-    rig.leftShoulder.rotation.z += (lShoulderZ - rig.leftShoulder.rotation.z) * damp;
-    rig.leftElbow.rotation.x += (lElbowX - rig.leftElbow.rotation.x) * damp;
+    // Stabilized head tracking
+    rig.headGroup.rotation.y += (pose.headYaw - rig.headGroup.rotation.y) * damp;
+    rig.headGroup.rotation.x += (pose.headPitch - rig.headGroup.rotation.x) * damp;
 
-    rig.rightShoulder.rotation.x += (rShoulderX - rig.rightShoulder.rotation.x) * damp;
-    rig.rightShoulder.rotation.z += (rShoulderZ - rig.rightShoulder.rotation.z) * damp;
-    rig.rightElbow.rotation.x += (rElbowX - rig.rightElbow.rotation.x) * damp;
+    // Articulated hips, knees & ankles
+    rig.leftHip.rotation.x += (pose.leftHipX - rig.leftHip.rotation.x) * damp;
+    rig.rightHip.rotation.x += (pose.rightHipX - rig.rightHip.rotation.x) * damp;
+    rig.leftKnee.rotation.x += (pose.leftKneeX - rig.leftKnee.rotation.x) * damp;
+    rig.rightKnee.rotation.x += (pose.rightKneeX - rig.rightKnee.rotation.x) * damp;
+    rig.leftAnkle.rotation.x += (pose.leftAnkleX - rig.leftAnkle.rotation.x) * damp;
+    rig.rightAnkle.rotation.x += (pose.rightAnkleX - rig.rightAnkle.rotation.x) * damp;
 
-    // 5. Dynamic Melee Slash Energy Ribbon Arc
+    // Articulated shoulders & elbows
+    rig.leftShoulder.rotation.x += (pose.leftShoulderX - rig.leftShoulder.rotation.x) * damp;
+    rig.leftShoulder.rotation.z += (pose.leftShoulderZ - rig.leftShoulder.rotation.z) * damp;
+    rig.leftElbow.rotation.x += (pose.leftElbowX - rig.leftElbow.rotation.x) * damp;
+
+    rig.rightShoulder.rotation.x += (pose.rightShoulderX - rig.rightShoulder.rotation.x) * damp;
+    rig.rightShoulder.rotation.z += (pose.rightShoulderZ - rig.rightShoulder.rotation.z) * damp;
+    rig.rightElbow.rotation.x += (pose.rightElbowX - rig.rightElbow.rotation.x) * damp;
+
+    // Dynamic Melee Slash Energy Ribbon Arc
     const arcMat = rig.slashArcMesh.material as THREE.MeshBasicMaterial;
     if (wDef.kind === 'melee' && swingRatio > 0) {
-      arcMat.opacity = Math.sin(swingRatio * Math.PI) * (wDef.id === 'plasma_blade' ? 0.85 : 0.42);
+      arcMat.opacity = Math.sin(swingRatio * Math.PI) * (wDef.id === 'plasma_blade' ? 0.88 : 0.46);
       rig.slashArcMesh.rotation.z = (1 - swingRatio) * 1.6 - 0.8;
     } else {
       arcMat.opacity = 0;
     }
   }
 
+  /**
+   * Drives realistic articulated bot locomotion (Stalker gallop & pounce crouch,
+   * Watcher hover banking & eye sweep, Guardian heavy bipedal stride & overhead slam,
+   * Hollow spectral float & lunge) using LocomotionSolver.
+   */
+  private applyEnemyLocomotion(enemy: WorldEnemy, dt: number, actualSpeed: number, timeSec: number): void {
+    enemy.moveSpeed += (actualSpeed - enemy.moveSpeed) * (1 - Math.exp(-10 * dt));
+    enemy.stridePhase += dt * (1.1 + enemy.moveSpeed * (enemy.kind === 'stalker' ? 2.15 : 1.45));
+
+    const yawDelta = Math.atan2(
+      Math.sin(enemy.yaw - enemy.prevYaw),
+      Math.cos(enemy.yaw - enemy.prevYaw),
+    );
+    const turnRate = THREE.MathUtils.clamp(yawDelta / Math.max(0.01, dt), -4.5, 4.5);
+    enemy.prevYaw = enemy.yaw;
+
+    const cfg = ENEMY_ARCHETYPES[enemy.kind];
+    const telegraphProgress =
+      enemy.state === 'telegraph' ? 1 - THREE.MathUtils.clamp(enemy.stateTimer / Math.max(0.1, cfg.telegraphDuration), 0, 1) : 0;
+
+    const pose = solveBotLocomotion({
+      kind: enemy.kind,
+      state: enemy.state,
+      moveSpeed: enemy.moveSpeed,
+      stridePhase: enemy.stridePhase,
+      timeSec,
+      turnRate,
+      telegraphProgress,
+    });
+
+    const rig = enemy.animRig;
+    const damp = 1 - Math.exp(-13 * dt);
+    const targetY = rig.baseBodyY + pose.bodyOffsetY;
+    rig.bodyGroup.position.y += (targetY - rig.bodyGroup.position.y) * damp;
+    rig.bodyGroup.rotation.x += (pose.bodyPitch - rig.bodyGroup.rotation.x) * damp;
+    rig.bodyGroup.rotation.y += (pose.torsoYaw - rig.bodyGroup.rotation.y) * damp;
+    rig.bodyGroup.rotation.z += (pose.bodyRoll - rig.bodyGroup.rotation.z) * damp;
+
+    if (rig.headGroup) {
+      rig.headGroup.rotation.y += (pose.headYaw - rig.headGroup.rotation.y) * damp;
+      rig.headGroup.rotation.x += (pose.headPitch - rig.headGroup.rotation.x) * damp;
+    }
+
+    for (let i = 0; i < rig.legPivots.length; i++) {
+      const targetLeg = pose.legAngles[i] ?? 0;
+      rig.legPivots[i].rotation.x += (targetLeg - rig.legPivots[i].rotation.x) * damp;
+    }
+    for (let i = 0; i < rig.armPivots.length; i++) {
+      const targetArm = pose.armAngles[i] ?? 0;
+      rig.armPivots[i].rotation.x += (targetArm - rig.armPivots[i].rotation.x) * damp;
+    }
+  }
+
   private updateEnemies(dt: number): void {
     const wantsSprint = this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight');
     let warning: string | null = null;
+    let nearestThreat: NearestThreatHud | null = null;
+    let nearestThreatDist = Infinity;
+
+    // Single-attacker coordination token: only 1 non-boss enemy telegraphs at a time so combat is fair
+    const activeNonBossTelegraph = this.world.enemies.some(
+      (e) => e.state === 'telegraph' && e.kind !== 'guardian',
+    );
+    let tokenTakenThisTick = activeNonBossTelegraph;
+
+    const playerInSafePoint = this.stealthStatus === 'safe_zone';
+    const playerHiddenInCover = this.stealthStatus === 'hidden_cover';
 
     for (const enemy of this.world.enemies) {
       // KO topple / dissolve transition
@@ -2441,103 +3390,251 @@ export class LastEchoEngine {
       const cfg = ENEMY_ARCHETYPES[enemy.kind];
       const distToPlayer = Math.hypot(this.player.x - enemy.x, this.player.z - enemy.z);
 
-      // Only actively engage once player is in the Forgotten City
-      if (this.region !== 'forgotten_city') {
+      // Only actively engage once player is in the Forgotten City or Safehouse/Tunnel perimeter
+      const inCityZone =
+        this.region === 'forgotten_city' ||
+        this.region === 'safehouse' ||
+        this.region === 'underground_tunnel';
+      if (!inCityZone) {
+        const prevX = enemy.x;
+        const prevZ = enemy.z;
         enemy.patrolAngle += dt * 0.45;
-        const px = enemy.homeX + Math.cos(enemy.patrolAngle) * (enemy.kind === 'guardian' ? 2.2 : 3.5);
-        const pz = enemy.homeZ + Math.sin(enemy.patrolAngle) * (enemy.kind === 'guardian' ? 2.2 : 3.5);
+        const patrolRadius = enemy.kind === 'guardian' ? 2.2 : 3.5;
+        const px = enemy.homeX + Math.cos(enemy.patrolAngle) * patrolRadius;
+        const pz = enemy.homeZ + Math.sin(enemy.patrolAngle) * patrolRadius;
+        const dxP = px - prevX;
+        const dzP = pz - prevZ;
+        if (Math.hypot(dxP, dzP) > 1e-4) {
+          const desiredYaw = Math.atan2(-dxP, -dzP);
+          const diff = Math.atan2(Math.sin(desiredYaw - enemy.yaw), Math.cos(desiredYaw - enemy.yaw));
+          enemy.yaw += diff * (1 - Math.exp(-8 * dt));
+        }
         enemy.x = px;
         enemy.z = pz;
         enemy.y = groundHeightAt(px, pz);
         enemy.root.position.set(enemy.x, enemy.y, enemy.z);
+        enemy.root.rotation.y = enemy.yaw;
+        const patrolSpd = Math.hypot(dxP, dzP) / Math.max(0.008, dt);
+        this.applyEnemyLocomotion(enemy, dt, patrolSpd, this.elapsedSeconds);
         continue;
       }
 
       const distToNoise = this.activeDecoy
         ? Math.hypot(this.activeDecoy.x - enemy.x, this.activeDecoy.z - enemy.z)
         : 999;
+      const distToWeaponNoise =
+        this.weaponNoiseTimer > 0
+          ? Math.hypot(this.weaponNoisePos.x - enemy.x, this.weaponNoisePos.z - enemy.z)
+          : 999;
+      const distToPhysicsNoise =
+        this.physicsNoiseTimer > 0
+          ? Math.hypot(this.physicsNoisePos.x - enemy.x, this.physicsNoisePos.z - enemy.z)
+          : 999;
+      const distToFootstepNoise =
+        this.footstepNoiseTimer > 0
+          ? Math.hypot(this.footstepNoisePos.x - enemy.x, this.footstepNoisePos.z - enemy.z)
+          : 999;
+
+      // Combine tactical cover boxes + solid structural walls for true line-of-sight occlusion
+      const losOccluders = this.world.coverBoxes.length > 0
+        ? [...this.world.coverBoxes, ...this.world.colliders]
+        : this.world.colliders;
+      const losBlocked = isLineOfSightBlocked(
+        enemy.x,
+        enemy.z,
+        this.player.x,
+        this.player.z,
+        losOccluders,
+      );
+
+      if (enemy.searchTimer > 0) {
+        enemy.searchTimer = Math.max(0, enemy.searchTimer - dt);
+        if (enemy.searchTimer <= 0) {
+          enemy.hasLastKnownPos = false;
+          enemy.hasInvestigateTarget = false;
+        }
+      }
 
       // Handle stunned -> telegraph -> attack -> recover finite state machine
       if (enemy.state === 'stunned') {
         enemy.stunTimer -= dt;
-        enemy.telegraphMat.emissiveIntensity = 0.25;
+        enemy.telegraphMat.emissive.setHex(0x38bdf8);
+        enemy.telegraphMat.emissiveIntensity = 0.35;
         if (enemy.stunTimer <= 0) {
           enemy.state = 'chase';
-          enemy.telegraphMat.emissiveIntensity = 1.0;
         }
       } else if (enemy.state === 'telegraph') {
-        enemy.stateTimer -= dt;
-        enemy.telegraphMat.emissiveIntensity = 3.2;
-        warning = `${cfg.name} incoming — Parry [${formatKeyCode(this.settings.keyBindings.blockParry)}] or Dash!`;
-        if (enemy.stateTimer <= 0) {
-          enemy.state = 'recover';
-          enemy.stateTimer = enemy.kind === 'guardian' && enemy.hp <= enemy.maxHp * 0.5 ? 0.78 : 1.05;
-          enemy.telegraphMat.emissiveIntensity = 1.0;
+        // Cancel telegraph cleanly if player ducked into a Safe Point
+        if (playerInSafePoint) {
+          enemy.state = 'investigate';
+          enemy.stateTimer = 0;
+        } else {
+          enemy.stateTimer -= dt;
+          enemy.telegraphMat.emissive.setHex(0xef4444);
+          enemy.telegraphMat.emissiveIntensity = 3.2;
+          warning = `${cfg.name} winding up — Parry [${formatKeyCode(this.settings.keyBindings.blockParry)}] or Dash!`;
+          if (enemy.stateTimer <= 0) {
+            enemy.state = 'recover';
+            enemy.stateTimer =
+              enemy.kind === 'guardian' && enemy.hp <= enemy.maxHp * 0.5
+                ? cfg.recoveryDuration * 0.8
+                : cfg.recoveryDuration;
+            enemy.telegraphMat.emissiveIntensity = 1.0;
 
-          // Deal damage if player is still in strike radius (unless on high 5.4m balcony above melee reach)
-          const strikeRange = enemy.kind === 'watcher' ? cfg.attackRange + 1.2 : cfg.attackRange + 0.9;
-          const heightClear = enemy.kind !== 'watcher' && this.player.y - enemy.y > 2.4;
-          if (distToPlayer <= strikeRange && !heightClear) {
-            this.applyPlayerDamage(cfg.damage, cfg.name, enemy);
+            // Deal damage only if player is still in range, not behind solid cover (for ranged), and not in Safe Point
+            const strikeRange = enemy.kind === 'watcher' ? cfg.attackRange + 0.8 : cfg.attackRange + 0.7;
+            const heightClear = enemy.kind !== 'watcher' && this.player.y - enemy.y > 2.4;
+            const rangedBlocked = enemy.kind === 'watcher' && losBlocked;
+            if (distToPlayer <= strikeRange && !heightClear && !rangedBlocked && !playerInSafePoint) {
+              this.applyPlayerDamage(cfg.damage, cfg.name, enemy);
+            }
           }
         }
       } else if (enemy.state === 'recover') {
         enemy.stateTimer -= dt;
+        enemy.telegraphMat.emissive.setHex(0xf59e0b);
+        enemy.telegraphMat.emissiveIntensity = 0.75;
         if (enemy.stateTimer <= 0) {
-          enemy.state = 'chase';
+          enemy.state = playerInSafePoint ? 'patrol' : 'chase';
         }
       } else {
-        const nextPerception = evaluateEnemyPerception({
+        const canTakeToken = enemy.kind === 'guardian' || !tokenTakenThisTick;
+        const perception = evaluateReactivePerception({
           kind: enemy.kind,
           distToPlayer,
           playerCrouching: this.player.crouching,
           playerSprinting: wantsSprint,
+          playerFlashlightOn: this.player.flashlightOn,
+          playerEchoMode: this.player.echoMode,
           hasNoiseDistraction: Boolean(this.activeDecoy),
           distToNoise,
+          weaponNoiseActive: this.weaponNoiseTimer > 0,
+          distToWeaponNoise,
+          physicsNoiseActive: this.physicsNoiseTimer > 0,
+          distToPhysicsNoise,
+          footstepNoiseActive: this.footstepNoiseTimer > 0,
+          distToFootstepNoise,
+          soundEvents: this.soundEvents,
+          enemyX: enemy.x,
+          enemyZ: enemy.z,
+          enemyYaw: enemy.yaw,
+          playerX: this.player.x,
+          playerZ: this.player.z,
+          occluders: losOccluders,
           currentState: enemy.state,
+          hasLastKnownPos: enemy.hasLastKnownPos,
+          searchTimer: enemy.searchTimer,
+          suspicion: enemy.suspicion,
+          dt,
           weather: this.weather,
+          playerInSafehouse: this.region === 'safehouse',
+          playerInSafePoint,
+          playerHiddenInCover,
+          lineOfSightBlocked: losBlocked,
+          canAcquireAttackToken: canTakeToken,
         });
 
-        if (nextPerception === 'telegraph') {
-          enemy.state = 'telegraph';
-          enemy.stateTimer = cfg.telegraphDuration;
-          this.audio.playEnemyTelegraph(enemy.kind);
-        } else {
-          enemy.state = nextPerception;
+        enemy.suspicion = perception.suspicion;
+        if (perception.triggerLabel) {
+          enemy.triggerReason = perception.triggerLabel;
+        }
+        if (perception.investigateTarget) {
+          enemy.investigateTargetX = perception.investigateTarget.x;
+          enemy.investigateTargetZ = perception.investigateTarget.z;
+          enemy.hasInvestigateTarget = true;
+          enemy.lastKnownX = perception.investigateTarget.x;
+          enemy.lastKnownZ = perception.investigateTarget.z;
+          enemy.hasLastKnownPos = true;
+          enemy.searchTimer = Math.max(enemy.searchTimer, 5.5);
         }
 
-        // Execute distinct movement policy per archetype
+        if (perception.nextState === 'telegraph') {
+          if (enemy.kind !== 'guardian') tokenTakenThisTick = true;
+          enemy.state = 'telegraph';
+          enemy.stateTimer = cfg.telegraphDuration;
+          enemy.lastKnownX = this.player.x;
+          enemy.lastKnownZ = this.player.z;
+          enemy.hasLastKnownPos = true;
+          enemy.searchTimer = 7.0;
+          this.audio.playEnemyTelegraph(enemy.kind);
+        } else {
+          enemy.state = perception.nextState;
+          if (perception.nextState === 'chase') {
+            enemy.lastKnownX = this.player.x;
+            enemy.lastKnownZ = this.player.z;
+            enemy.hasLastKnownPos = true;
+            enemy.searchTimer = 7.0;
+          }
+        }
+
+        // Visual color-coding by distinct AI state: Patrol (Teal) · Investigate (Amber) · Aggressive (Red)
+        const behaviorTier = mapAiStateToBehavior(enemy.state);
+        if (behaviorTier === 'patrol') {
+          enemy.telegraphMat.emissive.setHex(0x5eead4);
+          enemy.telegraphMat.emissiveIntensity = 0.7;
+        } else if (behaviorTier === 'investigate') {
+          enemy.telegraphMat.emissive.setHex(0xf59e0b);
+          enemy.telegraphMat.emissiveIntensity = 1.45;
+        } else {
+          enemy.telegraphMat.emissive.setHex(0xef4444);
+          enemy.telegraphMat.emissiveIntensity = 1.9;
+        }
+
+        // Execute distinct movement policy per AI behavior tier
         let targetX = enemy.homeX;
         let targetZ = enemy.homeZ;
         const speedBoost =
           enemy.kind === 'guardian'
-            ? (enemy.hp <= enemy.maxHp * 0.5 ? 1.22 : 1.0) *
-              (this.worldFlags.memoryChoice === 'bridge_restored' ? 1.12 : 1.0)
+            ? (enemy.hp <= enemy.maxHp * 0.5 ? 1.18 : 1.0) *
+              (this.worldFlags.memoryChoice === 'bridge_restored' ? 1.1 : 1.0)
             : 1.0;
         let moveSpd = cfg.speed * 0.55 * speedBoost;
 
-        if (enemy.state === 'investigate' && this.activeDecoy) {
-          targetX = this.activeDecoy.x;
-          targetZ = this.activeDecoy.z;
-          moveSpd = cfg.speed * 0.85;
+        if (enemy.state === 'investigate') {
+          if (perception.investigateTarget) {
+            targetX = perception.investigateTarget.x;
+            targetZ = perception.investigateTarget.z;
+            warning = warning ?? `${cfg.name} [INVESTIGATE] — ${perception.triggerLabel ?? 'checking sound'}`;
+          } else if (perception.alertSource === 'decoy' && this.activeDecoy) {
+            targetX = this.activeDecoy.x;
+            targetZ = this.activeDecoy.z;
+          } else if (enemy.hasInvestigateTarget) {
+            targetX = enemy.investigateTargetX;
+            targetZ = enemy.investigateTargetZ;
+          } else if (enemy.hasLastKnownPos) {
+            targetX = enemy.lastKnownX;
+            targetZ = enemy.lastKnownZ;
+          }
+          moveSpd = cfg.speed * 0.78;
+        } else if (enemy.state === 'search' && enemy.hasLastKnownPos) {
+          targetX = enemy.lastKnownX;
+          targetZ = enemy.lastKnownZ;
+          moveSpd = cfg.speed * 0.68;
+          warning = warning ?? `${cfg.name} [INVESTIGATE] — scanning last known area`;
         } else if (enemy.state === 'chase') {
-          warning = warning ?? `${cfg.name} tracking your position`;
+          const reasonTag =
+            perception.alertSource === 'flashlight'
+              ? ' (spotted flashlight)'
+              : perception.alertSource === 'echo'
+                ? ' (sensed Echo pulse)'
+                : '';
+          warning = warning ?? `${cfg.name} [AGGRESSIVE]${reasonTag}`;
           moveSpd = cfg.speed * speedBoost;
           if (enemy.kind === 'watcher') {
-            enemy.patrolAngle += dt * 1.1;
-            targetX = this.player.x + Math.cos(enemy.patrolAngle) * 7.5;
-            targetZ = this.player.z + Math.sin(enemy.patrolAngle) * 7.5;
-          } else if (enemy.kind === 'hollow') {
-            const ang = Math.atan2(this.player.z - enemy.z, this.player.x - enemy.x) + enemy.flankSign * 0.55;
-            targetX = enemy.x + Math.cos(ang) * 4;
-            targetZ = enemy.z + Math.sin(ang) * 4;
+            enemy.patrolAngle += dt * 1.0;
+            targetX = this.player.x + Math.cos(enemy.patrolAngle) * 7.8;
+            targetZ = this.player.z + Math.sin(enemy.patrolAngle) * 7.8;
+          } else if (enemy.kind === 'hollow' || !canTakeToken) {
+            const ang = Math.atan2(this.player.z - enemy.z, this.player.x - enemy.x) + enemy.flankSign * 0.75;
+            targetX = enemy.x + Math.cos(ang) * 4.2;
+            targetZ = enemy.z + Math.sin(ang) * 4.2;
           } else {
             targetX = this.player.x;
             targetZ = this.player.z;
           }
         } else {
-          enemy.patrolAngle += dt * 0.55;
-          const r = enemy.kind === 'guardian' ? 3.2 : 4.5;
+          enemy.patrolAngle += dt * 0.52;
+          const r = enemy.kind === 'guardian' ? 3.2 : 4.6;
           targetX = enemy.homeX + Math.cos(enemy.patrolAngle) * r;
           targetZ = enemy.homeZ + Math.sin(enemy.patrolAngle) * r;
         }
@@ -2545,14 +3642,45 @@ export class LastEchoEngine {
         const dx = targetX - enemy.x;
         const dz = targetZ - enemy.z;
         const d = Math.hypot(dx, dz);
-        if (d > 0.35) {
+        const prevEx = enemy.x;
+        const prevEz = enemy.z;
+        if (d > 0.45) {
           const nx = enemy.x + (dx / d) * moveSpd * dt;
           const nz = enemy.z + (dz / d) * moveSpd * dt;
           const res = resolveCircleAabbCollisions(nx, nz, 0.55, this.world.colliders);
           enemy.x = res.x;
           enemy.z = res.z;
-          enemy.yaw = Math.atan2(-dx, -dz);
+          const desiredYaw = Math.atan2(-dx, -dz);
+          const yawDiff = Math.atan2(Math.sin(desiredYaw - enemy.yaw), Math.cos(desiredYaw - enemy.yaw));
+          enemy.yaw += yawDiff * (1 - Math.exp(-9.5 * dt));
+        } else if (enemy.state === 'investigate' || enemy.state === 'search') {
+          // Sweep head/vision cone left and right at the sound origin to search for the player
+          enemy.scanPhase += dt * 2.2;
+          enemy.yaw += Math.sin(enemy.scanPhase) * 1.15 * dt;
         }
+        const actualSpeed = Math.hypot(enemy.x - prevEx, enemy.z - prevEz) / Math.max(0.008, dt);
+        this.applyEnemyLocomotion(enemy, dt, actualSpeed, this.elapsedSeconds);
+      }
+
+      if (enemy.state === 'telegraph' || enemy.state === 'recover' || enemy.state === 'stunned') {
+        // Face player smoothly during telegraph windup so strikes read clearly
+        if (enemy.state === 'telegraph') {
+          const desiredYaw = Math.atan2(-(this.player.x - enemy.x), -(this.player.z - enemy.z));
+          const yawDiff = Math.atan2(Math.sin(desiredYaw - enemy.yaw), Math.cos(desiredYaw - enemy.yaw));
+          enemy.yaw += yawDiff * (1 - Math.exp(-8 * dt));
+        }
+        this.applyEnemyLocomotion(enemy, dt, 0, this.elapsedSeconds);
+      }
+
+      if (distToPlayer < 26 && distToPlayer < nearestThreatDist) {
+        nearestThreatDist = distToPlayer;
+        nearestThreat = {
+          name: cfg.name,
+          behavior: mapAiStateToBehavior(enemy.state),
+          distance: Math.round(distToPlayer),
+          suspicion: Math.round(enemy.suspicion),
+          triggerReason: enemy.triggerReason,
+        };
       }
 
       enemy.y = groundHeightAt(enemy.x, enemy.z);
@@ -2561,6 +3689,125 @@ export class LastEchoEngine {
     }
 
     this.activeEnemyWarning = warning;
+    this.nearestThreat = nearestThreat;
+  }
+
+  private updateCompanionMarcus(dt: number): void {
+    const cm = this.world.companionMarcus;
+    const inCombatRegion =
+      this.region === 'forgotten_city' ||
+      this.region === 'safehouse' ||
+      this.region === 'underground_tunnel';
+
+    if (!this.worldFlags.marcusFollowing) {
+      cm.root.visible = false;
+      this.world.marcusTorso.visible = true;
+      this.companionStateLabel = 'Camp Watch';
+      return;
+    }
+
+    this.world.marcusTorso.visible = false;
+    cm.root.visible = inCombatRegion;
+    if (!inCombatRegion) {
+      this.companionStateLabel = 'Holding Perimeter';
+      return;
+    }
+
+    if (cm.fireCooldown > 0) cm.fireCooldown = Math.max(0, cm.fireCooldown - dt);
+
+    // Find nearest living threat within 18m
+    let nearestThreat: WorldEnemy | null = null;
+    let nearestDist = Infinity;
+    for (const enemy of this.world.enemies) {
+      if (enemy.state === 'ko') continue;
+      const d = Math.hypot(enemy.x - cm.x, enemy.z - cm.z);
+      if (d < nearestDist) {
+        nearestDist = d;
+        nearestThreat = enemy;
+      }
+    }
+
+    const distToPlayer = Math.hypot(this.player.x - cm.x, this.player.z - cm.z);
+    const decision = evaluateCompanionDecision({
+      following: true,
+      distToPlayer,
+      nearestThreatDist: nearestThreat ? nearestDist : null,
+      fireCooldown: cm.fireCooldown,
+      inCombatRegion,
+    });
+    this.companionStateLabel = decision.stateLabel;
+
+    // Smoothly follow behind player's left shoulder
+    const desiredX = this.player.x + Math.sin(this.player.yaw + 0.7) * 2.8;
+    const desiredZ = this.player.z + Math.cos(this.player.yaw + 0.7) * 2.8;
+    const dxP = desiredX - cm.x;
+    const dzP = desiredZ - cm.z;
+    const dP = Math.hypot(dxP, dzP);
+    let moving = false;
+    if (dP > 1.2) {
+      moving = true;
+      const spd = dP > 7 ? 6.4 : 4.5;
+      const nx = cm.x + (dxP / dP) * spd * dt;
+      const nz = cm.z + (dzP / dP) * spd * dt;
+      const res = resolveCircleAabbCollisions(nx, nz, 0.45, this.world.colliders);
+      cm.x = res.x;
+      cm.z = res.z;
+      cm.yaw = Math.atan2(-dxP, -dzP);
+    }
+
+    if (decision.mode === 'engage' && nearestThreat) {
+      const tx = nearestThreat.x - cm.x;
+      const tz = nearestThreat.z - cm.z;
+      cm.yaw = Math.atan2(-tx, -tz);
+      if (decision.shouldFire) {
+        cm.fireCooldown = 2.25;
+        this.audio.playPulseShot();
+        this.spawnBurst(cm.x, groundHeightAt(cm.x, cm.z) + 1.25, cm.z, 5);
+        const len = Math.max(0.01, Math.hypot(tx, tz));
+        this.damageEnemy(nearestThreat, 18, tx / len, tz / len, false);
+      }
+    }
+
+    const cy = groundHeightAt(cm.x, cm.z);
+    cm.root.position.set(cm.x, cy + (moving ? Math.abs(Math.sin(this.elapsedSeconds * 9.5)) * 0.045 : 0), cm.z);
+    const marcusYawDiff = Math.atan2(
+      Math.sin(cm.yaw - cm.root.rotation.y),
+      Math.cos(cm.yaw - cm.root.rotation.y),
+    );
+    cm.root.rotation.y += marcusYawDiff * (1 - Math.exp(-10 * dt));
+    const marcusDamp = 1 - Math.exp(-13 * dt);
+    const targetStride = moving ? Math.sin(this.elapsedSeconds * 9.5) * 0.58 : 0;
+    cm.leftLeg.rotation.x += (targetStride - cm.leftLeg.rotation.x) * marcusDamp;
+    cm.rightLeg.rotation.x += (-targetStride - cm.rightLeg.rotation.x) * marcusDamp;
+  }
+
+  private updateDynamicWorldEvents(dt: number): void {
+    if (this.region !== 'forgotten_city') return;
+    this.worldEventTimer -= dt;
+    if (this.worldEventTimer > 0) return;
+    this.worldEventTimer = 42 + Math.random() * 14;
+    this.worldFlags.worldEventsTriggered += 1;
+
+    const eventIdx = this.worldFlags.worldEventsTriggered % 3;
+    if (eventIdx === 1) {
+      // Event 1: Anomalous Echo Surge (replenishes Echo Energy + subtle ambient chime)
+      this.survival.echoEnergy = Math.min(this.survival.maxEchoEnergy, this.survival.echoEnergy + 30);
+      this.echoPulseFlash = 0.6;
+      this.audio.playEchoToggle(true);
+      this.worldEventBanner = 'ECHO SURGE · Atmospheric resonance recharged +30 Echo Energy';
+      this.worldEventBannerTimer = 6.0;
+    } else if (eventIdx === 2) {
+      // Event 2: Emergency 2189 Broadcast Fragment from the Spire
+      this.audio.playKeypadBeep();
+      this.worldEventBanner = 'EMERGENCY BROADCAST · "...Sector 07 temporal seal failing—seek the Relay Safehouse..."';
+      this.worldEventBannerTimer = 6.5;
+    } else {
+      // Event 3: Distant Watcher Perimeter Sweep
+      this.audio.playThunderRumble();
+      this.worldEventBanner = 'WATCHER SWEEP · Aerial sensors scanning the Forgotten City — crouch or extinguish flashlight';
+      this.worldEventBannerTimer = 6.5;
+    }
+    this.emitHud();
   }
 
   private applyPlayerDamage(amount: number, sourceName: string, attacker?: WorldEnemy): void {
@@ -2605,17 +3852,31 @@ export class LastEchoEngine {
     }
 
     if (defense.outcome === 'block') {
+      const mitigated = applyMitigatedPlayerDamage({
+        currentHealth: this.survival.health,
+        rawDamage: defense.damageTaken,
+        damageIframes: this.damageIframes,
+      });
+      if (mitigated.appliedDamage <= 0) return;
       this.survival.stamina = Math.max(0, this.survival.stamina - defense.staminaCost);
-      this.survival.health = Math.max(0, this.survival.health - defense.damageTaken);
-      this.trauma = Math.min(1, this.trauma + 0.28);
+      this.survival.health = mitigated.nextHealth;
+      this.damageIframes = mitigated.nextIframes * 0.7;
+      this.trauma = Math.min(1, this.trauma + 0.24);
       this.audio.playBlockThud();
-      this.showSubtitle('Blocked', `Guarded ${sourceName} (-${defense.damageTaken} Health).`, 'system', 2.0);
+      this.showSubtitle('Blocked', `Guarded ${sourceName} (-${mitigated.appliedDamage} Health).`, 'system', 2.0);
     } else {
-      this.survival.health = Math.max(0, this.survival.health - defense.damageTaken);
-      this.damageFlash = 1.0;
-      this.trauma = Math.min(1, this.trauma + 0.65);
+      const mitigated = applyMitigatedPlayerDamage({
+        currentHealth: this.survival.health,
+        rawDamage: defense.damageTaken,
+        damageIframes: this.damageIframes,
+      });
+      if (mitigated.appliedDamage <= 0) return;
+      this.survival.health = mitigated.nextHealth;
+      this.damageIframes = mitigated.nextIframes;
+      this.damageFlash = 0.9;
+      this.trauma = Math.min(1, this.trauma + 0.52);
       this.audio.playPlayerHurt();
-      this.showSubtitle('Warning', `Hit by ${sourceName} (-${defense.damageTaken} Health).`, 'system', 2.4);
+      this.showSubtitle('Warning', `Hit by ${sourceName} (-${mitigated.appliedDamage} Health).`, 'system', 2.4);
     }
 
     if (this.survival.health <= 0) {
@@ -2726,6 +3987,14 @@ export class LastEchoEngine {
       if (it.kind === 'echo_pedestal' && this.player.hasEchoDevice) continue;
       if (it.kind === 'relay_console' && this.worldFlags.labPowerRestored) continue;
       if (it.kind === 'blast_keypad' && this.worldFlags.blastDoorUnlocked) continue;
+      if (it.kind === 'past_armory_console' && (this.worldFlags.pastArmoryOpened || !this.player.hasEchoDevice)) continue;
+      if (it.kind === 'past_power_conduit' && (this.worldFlags.pastPowerRerouted || !this.player.hasEchoDevice)) continue;
+      if (
+        it.kind === 'past_bridge_anchor' &&
+        (this.worldFlags.memoryChoice === 'bridge_restored' || !this.player.hasEchoDevice)
+      ) {
+        continue;
+      }
       if (it.kind === 'anya_memory' && !this.player.hasEchoDevice) continue;
       if (it.kind === 'eve_memory' && !this.player.hasEchoDevice) continue;
       if (it.kind === 'fracture_rift' && !this.player.hasEchoDevice) continue;
@@ -2770,13 +4039,13 @@ export class LastEchoEngine {
       desiredPos.set(anchorX, anchorY, anchorZ);
       desiredLook.set(anchorX + lookDirX * 10, anchorY + lookDirY * 10, anchorZ + lookDirZ * 10);
     } else {
-      // Third-person over-the-shoulder offset with raycast wall pull-in
-      const shoulderOffsetX = cosY * 0.55;
-      const shoulderOffsetZ = -sinY * 0.55;
-      const distBack = 3.5;
+      // Heroic God of War-inspired over-the-shoulder framing with smooth raycast wall pull-in
+      const shoulderOffsetX = cosY * 0.72;
+      const shoulderOffsetZ = -sinY * 0.72;
+      const distBack = 3.35;
 
       const targetCamX = anchorX - lookDirX * distBack + shoulderOffsetX;
-      const targetCamY = Math.max(this.player.y + 0.65, anchorY - lookDirY * distBack + 0.45);
+      const targetCamY = Math.max(this.player.y + 0.65, anchorY - lookDirY * distBack + 0.38);
       const targetCamZ = anchorZ - lookDirZ * distBack + shoulderOffsetZ;
 
       const origin = this._v3.set(anchorX, anchorY, anchorZ);
@@ -2867,11 +4136,23 @@ export class LastEchoEngine {
 
     for (const enemy of this.world.enemies) {
       if (enemy.state === 'ko') continue;
+      const behavior = mapAiStateToBehavior(enemy.state);
       list.push({
         x: enemy.x,
         z: enemy.z,
         kind: enemy.kind === 'guardian' ? 'boss' : 'enemy',
-        alerted: enemy.state === 'chase' || enemy.state === 'telegraph',
+        alerted: behavior === 'aggressive',
+        behavior,
+      });
+    }
+
+    for (const ev of this.soundEvents) {
+      if (ev.remaining <= 0) continue;
+      list.push({
+        x: ev.x,
+        z: ev.z,
+        kind: 'sound',
+        soundRadius: ev.radius,
       });
     }
     return list;
@@ -2894,6 +4175,18 @@ export class LastEchoEngine {
     };
   }
 
+  private getCompanionHudStatus(): CompanionHudStatus | null {
+    if (!this.worldFlags.marcusFollowing) return null;
+    const cm = this.world.companionMarcus;
+    return {
+      active: cm.root.visible,
+      name: 'Marcus',
+      hp: Math.round(cm.hp),
+      maxHp: cm.maxHp,
+      stateLabel: this.companionStateLabel,
+    };
+  }
+
   private emitHud(): void {
     const stage = computeMissionStage(this.player.hasEchoDevice, this.region, this.worldFlags);
     const obj = getMissionObjective(stage, this.worldFlags);
@@ -2912,20 +4205,35 @@ export class LastEchoEngine {
       weaponId: this.player.weaponId,
       unlockedWeapons: [...this.player.unlockedWeapons],
       weaponUpgrades: { ...this.player.weaponUpgrades },
+      weaponStatUpgrades: {
+        crowbar: { ...this.player.weaponStatUpgrades.crowbar },
+        plasma_blade: { ...this.player.weaponStatUpgrades.plasma_blade },
+        pistol: { ...this.player.weaponStatUpgrades.pistol },
+        arc_rifle: { ...this.player.weaponStatUpgrades.arc_rifle },
+      },
+      weaponDurability: { ...this.player.weaponDurability },
+      combatPoints: this.player.combatPoints,
       ammo: this.player.ammo,
       crouching: this.player.crouching,
+      stealthStatus: this.stealthStatus,
+      activeSafePointName: this.activeSafePointName,
+      nearestThreat: this.nearestThreat,
       blocking: this.blocking,
       parryFlash: this.parryFlash,
       flashlightOn: this.player.flashlightOn,
       dashReady: this.dashCooldown <= 0 && this.survival.stamina >= 18,
       hasEchoDevice: this.player.hasEchoDevice,
       echoMode: this.player.echoMode,
+      projectionTimer: this.projectionTimer,
+      projectionMaxTimer: this.projectionMaxTimer,
       inventory: { ...this.inventory },
+      safehouseStash: { ...this.safehouseStash },
       backpackCapacity: this.backpackCapacity,
       worldFlags: {
         ...this.worldFlags,
         collectedPickupIds: [...this.worldFlags.collectedPickupIds],
         discoveredLogIds: [...this.worldFlags.discoveredLogIds],
+        investigationClues: [...this.worldFlags.investigationClues],
       },
       interactPrompt: this.interactPrompt,
       subtitle: this.settings.subtitles ? this.subtitle : null,
@@ -2938,6 +4246,8 @@ export class LastEchoEngine {
       minimapEntities: this.buildMinimapEntities(),
       activeEnemyWarning: this.activeEnemyWarning,
       bossStatus: this.getBossHudStatus(),
+      companionStatus: this.getCompanionHudStatus(),
+      worldEventBanner: this.worldEventBanner,
     });
   }
 

@@ -2,19 +2,45 @@ export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
 
 export type GameOverReason = 'victory' | 'defeat' | null;
 
-export type EndingId = 'restore_humanity' | 'merge_lattice' | 'shatter_archive';
+export type EndingId =
+  | 'restore_humanity'
+  | 'merge_lattice'
+  | 'shatter_archive'
+  | 'rewrite_timeline';
 
 export type CameraMode = 'third' | 'first';
 
-export type EchoMode = 'off' | 'trace' | 'memory' | 'resonance' | 'fracture';
+export type EchoMode = 'off' | 'trace' | 'memory' | 'resonance' | 'fracture' | 'projection';
 
 export type WeaponId = 'crowbar' | 'plasma_blade' | 'pistol' | 'arc_rifle';
 
-export type RegionId = 'facility' | 'forgotten_city' | 'echo_vault';
+export type RegionId =
+  | 'facility'
+  | 'forgotten_city'
+  | 'safehouse'
+  | 'underground_tunnel'
+  | 'echo_vault';
 
 export type WeatherKind = 'clear_dusk' | 'overcast_mist' | 'echo_rain' | 'thunderstorm';
 
 export type QualityPreset = 'low' | 'medium' | 'high';
+
+export type TouchLayoutPreset = 'standard' | 'compact' | 'left_handed';
+
+export type SaveSlotId = 'autosave' | 'slot_1' | 'slot_2' | 'slot_3';
+
+export type InvestigationClueId =
+  | 'clue_hospital_tag'
+  | 'clue_neural_splice'
+  | 'clue_future_timestamp';
+
+export interface InvestigationClueDef {
+  id: InvestigationClueId;
+  title: string;
+  location: string;
+  summary: string;
+  body: string;
+}
 
 export type BindableAction =
   | 'moveForward'
@@ -118,6 +144,52 @@ export interface SurvivalStats {
   maxEchoEnergy: number;
 }
 
+export type WeaponStatKey = 'damage' | 'range' | 'durability';
+
+export interface WeaponStatLevels {
+  damage: number;
+  range: number;
+  durability: number;
+}
+
+export type EnemyBehaviorTier = 'patrol' | 'investigate' | 'aggressive';
+
+export type EnvironmentalSoundKind =
+  | 'gunshot'
+  | 'decoy'
+  | 'physics_impact'
+  | 'footstep'
+  | 'echo_pulse'
+  | 'door_slam';
+
+export interface EnvironmentalSoundEvent {
+  id: string;
+  kind: EnvironmentalSoundKind;
+  x: number;
+  z: number;
+  radius: number;
+  loudness: number; // 0.3..1.5 priority weight
+  remaining: number;
+  maxDuration: number;
+}
+
+export type StealthStatus = 'exposed' | 'crouched' | 'hidden_cover' | 'safe_zone';
+
+export type MemoryAlterationId =
+  | 'armory_door_opened'
+  | 'power_grid_rerouted'
+  | 'tunnel_seal_released'
+  | 'bridge_restored'
+  | 'anomalies_suppressed';
+
+export interface NearestThreatHud {
+  name: string;
+  behavior: EnemyBehaviorTier;
+  distance: number;
+  suspicion?: number; // 0..100
+  triggerReason?: string;
+}
+
 export interface PlayerSnapshot {
   x: number;
   y: number;
@@ -128,6 +200,9 @@ export interface PlayerSnapshot {
   weaponId: WeaponId;
   unlockedWeapons: WeaponId[];
   weaponUpgrades: Record<WeaponId, number>;
+  weaponStatUpgrades: Record<WeaponId, WeaponStatLevels>;
+  weaponDurability: Record<WeaponId, number>;
+  combatPoints: number;
   ammo: number;
   crouching: boolean;
   flashlightOn: boolean;
@@ -146,17 +221,27 @@ export interface WorldFlags {
   watchedEveMemory: boolean;
   watchedArchitectFracture: boolean;
   memoryChoice: MemoryAlterationChoice;
+  pastArmoryOpened: boolean;
+  pastPowerRerouted: boolean;
+  pastTunnelReleased: boolean;
+  echoAlterations: MemoryAlterationId[];
+  safehouseRepaired: boolean;
+  tunnelGateOpened: boolean;
   marcusTrust: number; // -2 to +3
   marcusSpoken: boolean;
   marcusHelped: boolean;
+  marcusFollowing: boolean;
+  echoUpgradeLevel: number; // 0..3
   bossDefeated: boolean;
   radioActivated: boolean;
   vaultUnlocked: boolean;
   endingChosen: EndingId | null;
   fracturesFound: number;
   enemiesDefeated: number;
+  worldEventsTriggered: number;
   collectedPickupIds: string[];
   discoveredLogIds: string[];
+  investigationClues: InvestigationClueId[];
 }
 
 export interface SubtitleCue {
@@ -177,6 +262,12 @@ export interface InteractPrompt {
 export interface GameSettings {
   quality: QualityPreset;
   mouseSensitivity: number; // 0.5..2.0
+  touchAimSensitivity: number; // 0.5..2.0
+  touchButtonScale: number; // 0.8..1.35
+  touchLayout: TouchLayoutPreset;
+  autoAim: boolean;
+  haptics: boolean;
+  minimalHud: boolean;
   subtitles: boolean;
   voicedLogs: boolean;
   invertY: boolean;
@@ -189,8 +280,10 @@ export interface GameSettings {
 export interface MinimapEntity {
   x: number;
   z: number;
-  kind: 'enemy' | 'boss' | 'objective' | 'npc' | 'echo';
+  kind: 'enemy' | 'boss' | 'objective' | 'npc' | 'echo' | 'sound';
   alerted?: boolean;
+  behavior?: EnemyBehaviorTier;
+  soundRadius?: number;
 }
 
 export interface BossHudStatus {
@@ -201,6 +294,14 @@ export interface BossHudStatus {
   shielded: boolean;
   shieldTimer: number;
   phase: 1 | 2;
+}
+
+export interface CompanionHudStatus {
+  active: boolean;
+  name: string;
+  hp: number;
+  maxHp: number;
+  stateLabel: string;
 }
 
 export interface HudSnapshot {
@@ -217,18 +318,29 @@ export interface HudSnapshot {
   weaponId: WeaponId;
   unlockedWeapons: WeaponId[];
   weaponUpgrades: Record<WeaponId, number>;
+  weaponStatUpgrades: Record<WeaponId, WeaponStatLevels>;
+  weaponDurability: Record<WeaponId, number>;
+  combatPoints: number;
   ammo: number;
   crouching: boolean;
+  stealthStatus: StealthStatus;
+  activeSafePointName: string | null;
+  nearestThreat: NearestThreatHud | null;
   blocking: boolean;
   parryFlash: number;
   flashlightOn: boolean;
   dashReady: boolean;
   hasEchoDevice: boolean;
   echoMode: EchoMode;
+  projectionTimer: number;
+  projectionMaxTimer: number;
   inventory: Partial<Record<ItemId, number>>;
+  safehouseStash: Partial<Record<ItemId, number>>;
   backpackCapacity: number;
   worldFlags: WorldFlags;
   bossStatus: BossHudStatus | null;
+  companionStatus: CompanionHudStatus | null;
+  worldEventBanner: string | null;
   gamepadConnected: boolean;
   interactPrompt: InteractPrompt | null;
   subtitle: SubtitleCue | null;
@@ -244,14 +356,31 @@ export interface HudSnapshot {
 export interface SaveFileV1 {
   version: 1;
   savedAt: number;
+  slotId?: SaveSlotId;
+  slotLabel?: string;
   elapsedSeconds: number;
   missionStage: MissionStage;
   region: RegionId;
   player: PlayerSnapshot;
   survival: SurvivalStats;
   inventory: Partial<Record<ItemId, number>>;
+  safehouseStash?: Partial<Record<ItemId, number>>;
   backpackCapacity: number;
   worldFlags: WorldFlags;
+}
+
+export interface SaveSlotSummary {
+  slotId: SaveSlotId;
+  label: string;
+  exists: boolean;
+  corrupted?: boolean;
+  savedAt?: number;
+  elapsedSeconds?: number;
+  region?: RegionId;
+  missionStage?: MissionStage;
+  cluesFound?: number;
+  safehouseRepaired?: boolean;
+  marcusFollowing?: boolean;
 }
 
 export interface Aabb2D {
@@ -269,6 +398,7 @@ export type EnemyKind = 'stalker' | 'watcher' | 'hollow' | 'guardian';
 export type EnemyAiState =
   | 'patrol'
   | 'investigate'
+  | 'search'
   | 'chase'
   | 'telegraph'
   | 'attack'
@@ -288,6 +418,7 @@ export interface DialogueChoice {
   grantMedkit?: boolean;
   consumeItem?: ItemId;
   marksHelped?: boolean;
+  recruitCompanion?: boolean;
 }
 
 export interface EndingOutcome {

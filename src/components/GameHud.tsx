@@ -1,5 +1,11 @@
 import React, { useEffect, useRef } from 'react';
-import { WEATHER_LABELS, WEAPON_DEFS, WEAPON_ORDER, formatKeyCode } from '../game/rules';
+import {
+  WEATHER_LABELS,
+  WEAPON_DEFS,
+  WEAPON_ORDER,
+  computeWeaponMaxDurability,
+  formatKeyCode,
+} from '../game/rules';
 import type { EchoMode, HudSnapshot, KeyBindings, WeaponId } from '../game/types';
 
 interface GameHudProps {
@@ -7,6 +13,9 @@ interface GameHudProps {
   muted: boolean;
   keyBindings: KeyBindings;
   showWindowsActionBar: boolean;
+  minimalHud: boolean;
+  touchControlsActive: boolean;
+  onToggleMinimalHud: () => void;
   onToggleCamera: () => void;
   onToggleEcho: () => void;
   onSelectEchoMode: (mode: EchoMode) => void;
@@ -33,6 +42,7 @@ const ECHO_MODES: Array<{ mode: EchoMode; keyNum: string; label: string; color: 
   { mode: 'memory', keyNum: '2', label: 'Memory', color: '#38bdf8' },
   { mode: 'resonance', keyNum: '3', label: 'Resonance', color: '#34d399' },
   { mode: 'fracture', keyNum: '4', label: 'Fracture', color: '#f59e0b' },
+  { mode: 'projection', keyNum: '5', label: 'Project', color: '#2dd4bf' },
 ];
 
 export const GameHud: React.FC<GameHudProps> = ({
@@ -40,6 +50,9 @@ export const GameHud: React.FC<GameHudProps> = ({
   muted,
   keyBindings,
   showWindowsActionBar,
+  minimalHud,
+  touchControlsActive,
+  onToggleMinimalHud,
   onToggleCamera,
   onToggleEcho,
   onSelectEchoMode,
@@ -127,6 +140,38 @@ export const GameHud: React.FC<GameHudProps> = ({
       ctx.fillRect(bx1, bz1, bx2 - bx1, bz2 - bz1);
     }
 
+    // Old Relay Safehouse footprint (West Plaza)
+    const [shx1, shz1] = toMap(-19.5, -68.5);
+    const [shx2, shz2] = toMap(-11.5, -58.5);
+    ctx.fillStyle = hud.worldFlags.safehouseRepaired
+      ? 'rgba(224, 159, 62, 0.26)'
+      : 'rgba(148, 163, 184, 0.14)';
+    ctx.fillRect(shx1, shz1, shx2 - shx1, shz2 - shz1);
+    ctx.strokeStyle = hud.worldFlags.safehouseRepaired
+      ? 'rgba(224, 159, 62, 0.85)'
+      : 'rgba(148, 163, 184, 0.5)';
+    ctx.strokeRect(shx1, shz1, shx2 - shx1, shz2 - shz1);
+
+    // East Plaza Underground Maintenance Tunnel footprint
+    const [tx1, tz1] = toMap(13.5, -73);
+    const [tx2, tz2] = toMap(24.5, -54);
+    ctx.fillStyle = hud.worldFlags.tunnelGateOpened
+      ? 'rgba(45, 212, 191, 0.18)'
+      : 'rgba(167, 139, 250, 0.12)';
+    ctx.fillRect(tx1, tz1, tx2 - tx1, tz2 - tz1);
+    ctx.strokeStyle = hud.worldFlags.tunnelGateOpened
+      ? 'rgba(45, 212, 191, 0.65)'
+      : 'rgba(167, 139, 250, 0.45)';
+    ctx.strokeRect(tx1, tz1, tx2 - tx1, tz2 - tz1);
+
+    // East Courtyard Shelter House (Safe Point refuge)
+    const [ehx1, ehz1] = toMap(12.2, -44.2);
+    const [ehx2, ehz2] = toMap(19.2, -36.2);
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+    ctx.fillRect(ehx1, ehz1, ehx2 - ehx1, ehz2 - ehz1);
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.8)';
+    ctx.strokeRect(ehx1, ehz1, ehx2 - ehx1, ehz2 - ehz1);
+
     // Main highway spine
     const [rx, rz1] = toMap(0, -28);
     const [, rz2] = toMap(0, -75);
@@ -165,10 +210,22 @@ export const GameHud: React.FC<GameHudProps> = ({
         ctx.arc(clampedX, clampedY, 3, 0, Math.PI * 2);
         ctx.fill();
       } else if (ent.kind === 'enemy') {
-        ctx.fillStyle = ent.alerted ? '#ef4444' : '#f97316';
+        ctx.fillStyle =
+          ent.behavior === 'aggressive' || ent.alerted
+            ? '#ef4444'
+            : ent.behavior === 'investigate'
+              ? '#f59e0b'
+              : '#5eead4';
         ctx.beginPath();
-        ctx.arc(clampedX, clampedY, ent.alerted ? 3.8 : 2.8, 0, Math.PI * 2);
+        ctx.arc(clampedX, clampedY, ent.behavior === 'aggressive' ? 3.8 : 2.9, 0, Math.PI * 2);
         ctx.fill();
+      } else if (ent.kind === 'sound') {
+        const ringR = Math.min(24, Math.max(5, (ent.soundRadius ?? 12) * scale * 0.45));
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.58)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(clampedX, clampedY, ringR, 0, Math.PI * 2);
+        ctx.stroke();
       }
     }
 
@@ -191,23 +248,46 @@ export const GameHud: React.FC<GameHudProps> = ({
     ctx.closePath();
     ctx.fill();
     ctx.restore();
-  }, [hud.playerPos, hud.minimapEntities, hud.worldFlags.vaultUnlocked, hud.worldFlags.memoryChoice, hud.region]);
+  }, [
+    hud.playerPos,
+    hud.minimapEntities,
+    hud.worldFlags.vaultUnlocked,
+    hud.worldFlags.memoryChoice,
+    hud.worldFlags.safehouseRepaired,
+    hud.worldFlags.tunnelGateOpened,
+    hud.region,
+    minimalHud,
+  ]);
 
   const isEchoActive = hud.echoMode !== 'off';
   const activeWeapon = WEAPON_DEFS[hud.weaponId];
+  const activeDurMax = computeWeaponMaxDurability(
+    hud.weaponId,
+    hud.weaponStatUpgrades[hud.weaponId]?.durability ?? 0,
+  );
+  const activeDurCur = hud.weaponDurability[hud.weaponId] ?? activeDurMax;
+  const activeDurPct = Math.max(0, Math.min(100, (activeDurCur / Math.max(1, activeDurMax)) * 100));
   const healthPct = Math.max(0, Math.min(100, (hud.survival.health / hud.survival.maxHealth) * 100));
   const ghostPct = Math.max(healthPct, Math.min(100, (ghostHealthRef.current / hud.survival.maxHealth) * 100));
   const staminaPct = Math.max(0, Math.min(100, (hud.survival.stamina / hud.survival.maxStamina) * 100));
   const echoPct = Math.max(0, Math.min(100, (hud.survival.echoEnergy / hud.survival.maxEchoEnergy) * 100));
+  const projectionPct =
+    hud.projectionMaxTimer > 0
+      ? Math.max(0, Math.min(100, (hud.projectionTimer / hud.projectionMaxTimer) * 100))
+      : 0;
   const medkitCount = hud.inventory.medkit ?? 0;
   const decoyCount = hud.inventory.noise_distraction ?? 0;
 
   const regionLabel =
     hud.region === 'facility'
       ? 'Sector 07 · Research Facility'
-      : hud.region === 'echo_vault'
-        ? 'Act 2 · Echo Core Vault'
-        : 'Forgotten City · Surface';
+      : hud.region === 'safehouse'
+        ? 'Old Relay Safehouse · Sanctuary'
+        : hud.region === 'underground_tunnel'
+          ? 'East Plaza · Maintenance Tunnel'
+          : hud.region === 'echo_vault'
+            ? 'Act 2 · Echo Core Vault'
+            : 'Forgotten City · Surface';
 
   const boss = hud.bossStatus && hud.bossStatus.active ? hud.bossStatus : null;
   const bossHpPct = boss ? Math.max(0, Math.min(100, (boss.hp / boss.maxHp) * 100)) : 0;
@@ -285,6 +365,19 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       )}
 
+      {/* TOP-CENTER: Dynamic World Event Banner */}
+      {hud.worldEventBanner && (
+        <div
+          className={`fixed left-1/2 -translate-x-1/2 ${
+            boss ? 'top-28' : 'top-4'
+          } max-w-md w-[88vw] sm:w-auto px-4 py-1.5 bg-[#0a1017]/90 border border-[#5eead4]/40 text-center`}
+        >
+          <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#5eead4]">
+            {hud.worldEventBanner}
+          </span>
+        </div>
+      )}
+
       {/* Exact Center Reticle (0, 0) */}
       <div
         className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none"
@@ -324,108 +417,173 @@ export const GameHud: React.FC<GameHudProps> = ({
         </svg>
       </div>
 
-      {/* TOP-LEFT CLUSTER: Region, Weather & Objective */}
-      <div className="fixed top-4 left-4 md:top-5 md:left-6 max-w-sm">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-semibold tracking-[0.16em] uppercase text-[#9fb1c4] hud-text-shadow">
-          <span>{regionLabel}</span>
-          <span aria-hidden="true">·</span>
-          <span>{hud.cameraMode === 'third' ? '3rd Person' : '1st Person'}</span>
-          {hud.region === 'forgotten_city' && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="text-[#5eead4]">{WEATHER_LABELS[hud.weather]}</span>
-            </>
-          )}
-          {hud.gamepadConnected && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="text-[#e09f3e]">Gamepad</span>
-            </>
-          )}
-        </div>
-        <div className="mt-1 text-sm md:text-[15px] font-semibold text-[#eef4f9] hud-text-shadow leading-snug">
+      {/* TOP-LEFT CLUSTER: Region, Weather, Objective & Companion Marcus */}
+      <div className="fixed top-12 left-3 right-3 sm:right-auto sm:top-5 sm:left-6 max-w-sm bg-[#0a0e13]/78 border border-white/10 px-2.5 py-2 sm:bg-transparent sm:border-0 sm:p-0">
+        {!minimalHud && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] font-semibold tracking-[0.14em] sm:tracking-[0.16em] uppercase text-[#9fb1c4] hud-text-shadow">
+            <span>{regionLabel}</span>
+            <span aria-hidden="true">·</span>
+            <span>{hud.cameraMode === 'third' ? '3rd Person' : '1st Person'}</span>
+            {(hud.region === 'forgotten_city' || hud.region === 'safehouse') && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#5eead4]">{WEATHER_LABELS[hud.weather]}</span>
+              </>
+            )}
+            {hud.gamepadConnected && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#e09f3e]">Gamepad</span>
+              </>
+            )}
+          </div>
+        )}
+        <div className="mt-0.5 sm:mt-1 text-xs sm:text-sm md:text-[15px] font-semibold text-[#eef4f9] hud-text-shadow leading-snug">
           {hud.objectiveText}
         </div>
-        <div className="mt-0.5 text-xs text-[#b5c4d3] hud-text-shadow leading-snug">
-          {hud.objectiveHint}
+        {!minimalHud && (
+          <div className="mt-0.5 text-[11px] sm:text-xs text-[#b5c4d3] hud-text-shadow leading-snug">
+            {hud.objectiveHint}
+          </div>
+        )}
+        {hud.companionStatus && hud.companionStatus.active && (
+          <div className="mt-1.5 inline-flex items-center gap-2 px-2.5 py-1 text-[11px] font-semibold bg-[#0e151d]/90 border border-[#e09f3e]/45 text-[#eef4f9]">
+            <span className="text-[#e09f3e] uppercase tracking-wider">{hud.companionStatus.name}</span>
+            <span className="text-[#9fb1c4]" aria-hidden="true">·</span>
+            <span className="text-[#5eead4]">{hud.companionStatus.stateLabel}</span>
+          </div>
+        )}
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {hud.stealthStatus === 'safe_zone' && (
+            <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider bg-[#261c0f]/92 border border-[#f59e0b]/65 text-[#fcd34d]">
+              Safe Point · {hud.activeSafePointName ?? 'Sanctuary'}
+            </span>
+          )}
+          {hud.stealthStatus === 'hidden_cover' && (
+            <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider bg-[#0c242b]/92 border border-[#5eead4]/60 text-[#5eead4]">
+              Hidden in Cover
+            </span>
+          )}
+          {hud.nearestThreat && (
+            <span
+              className={`px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider border ${
+                hud.nearestThreat.behavior === 'aggressive'
+                  ? 'bg-[#3b1214]/92 border-[#ef4444]/65 text-[#fecaca]'
+                  : hud.nearestThreat.behavior === 'investigate'
+                    ? 'bg-[#2a1d0b]/92 border-[#f59e0b]/65 text-[#fde68a]'
+                    : 'bg-[#0e1c22]/92 border-[#5eead4]/45 text-[#99f6e4]'
+              }`}
+            >
+              {hud.nearestThreat.name} · {hud.nearestThreat.behavior} ({hud.nearestThreat.distance}m)
+              {hud.nearestThreat.suspicion !== undefined && hud.nearestThreat.suspicion > 0
+                ? ` · ${hud.nearestThreat.suspicion}%`
+                : ''}
+              {hud.nearestThreat.behavior !== 'patrol' && hud.nearestThreat.triggerReason
+                ? ` · ${hud.nearestThreat.triggerReason}`
+                : ''}
+            </span>
+          )}
         </div>
         {hud.activeEnemyWarning && (
-          <div className="mt-2 inline-block px-2.5 py-1 text-xs font-semibold text-[#fef2f2] bg-[#7f1d1d]/90 border border-[#ef4444]/60">
+          <div className="mt-1.5 inline-block px-2.5 py-1 text-xs font-semibold text-[#fef2f2] bg-[#7f1d1d]/90 border border-[#ef4444]/60">
             {hud.activeEnemyWarning}
           </div>
         )}
       </div>
 
       {/* TOP-RIGHT CLUSTER: Utility Buttons + Live Minimap */}
-      <div className="fixed top-4 right-4 md:top-5 md:right-6 flex flex-col items-end gap-2.5">
-        <div className="flex items-center gap-1.5 pointer-events-auto">
+      <div className="fixed top-2.5 right-3 sm:top-5 sm:right-6 flex flex-col items-end gap-2.5">
+        <div className="flex items-center gap-1 sm:gap-1.5 pointer-events-auto">
           <button
             type="button"
             tabIndex={-1}
-            aria-label={`Help and Story Journal (${formatKeyCode(keyBindings.journal)})`}
-            title={`Help & Story Journal [${formatKeyCode(keyBindings.journal)}]`}
+            aria-label={minimalHud ? 'Show Full HUD (U)' : 'Toggle Minimal Immersive HUD (U)'}
+            title={minimalHud ? 'Show Full HUD [U]' : 'Minimal HUD [U]'}
             onClick={(e) => {
               e.currentTarget.blur();
-              onOpenJournal();
+              onToggleMinimalHud();
             }}
-            className="h-9 px-2.5 flex items-center gap-1.5 text-xs font-semibold text-[#5eead4] bg-[#0e1319]/88 hover:bg-[#1a222d] border border-[#5eead4]/35 cursor-pointer whitespace-nowrap"
+            className={`h-8 sm:h-9 px-2 sm:px-2.5 flex items-center gap-1 text-[11px] sm:text-xs font-semibold border cursor-pointer whitespace-nowrap ${
+              minimalHud
+                ? 'text-[#0a0d11] bg-[#5eead4] border-[#5eead4]'
+                : 'text-[#b5c4d3] bg-[#0e1319]/85 hover:bg-[#1a222d] border-white/12'
+            }`}
           >
-            <span>Help</span>
-            <span className="font-mono-num text-[10px] opacity-80">[{formatKeyCode(keyBindings.journal)}]</span>
+            <span>HUD</span>
+            <span className="hidden sm:inline font-mono-num text-[10px] opacity-80">[U]</span>
           </button>
 
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label={`Switch Camera Perspective (${formatKeyCode(keyBindings.cameraSwitch)})`}
-            title={`Switch Camera [${formatKeyCode(keyBindings.cameraSwitch)}]`}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onToggleCamera();
-            }}
-            className="h-9 px-2.5 flex items-center gap-1.5 text-xs font-medium text-[#dde6ef] bg-[#0e1319]/85 hover:bg-[#1a222d] border border-white/12 cursor-pointer whitespace-nowrap"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
-              <circle cx="12" cy="12" r="2.5" />
-            </svg>
-            <span className="font-mono-num">{hud.cameraMode === 'third' ? '3P' : '1P'}</span>
-          </button>
+          {!minimalHud && (
+            <>
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={`Help and Story Journal (${formatKeyCode(keyBindings.journal)})`}
+                title={`Help & Story Journal [${formatKeyCode(keyBindings.journal)}]`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenJournal();
+                }}
+                className="h-8 sm:h-9 px-2 sm:px-2.5 flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold text-[#5eead4] bg-[#0e1319]/88 hover:bg-[#1a222d] border border-[#5eead4]/35 cursor-pointer whitespace-nowrap"
+              >
+                <span>Help</span>
+                <span className="hidden sm:inline font-mono-num text-[10px] opacity-80">[{formatKeyCode(keyBindings.journal)}]</span>
+              </button>
 
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label={`Open Inventory, Crafting and Weapon Workbench (${formatKeyCode(keyBindings.inventory)})`}
-            title={`Inventory & Workbench [${formatKeyCode(keyBindings.inventory)}]`}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onOpenInventory();
-            }}
-            className="h-9 px-2.5 flex items-center gap-1.5 text-xs font-medium text-[#dde6ef] bg-[#0e1319]/85 hover:bg-[#1a222d] border border-white/12 cursor-pointer whitespace-nowrap"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <path d="M5 9h14l-1 11H6L5 9Z" />
-              <path d="M9 9V6a3 3 0 0 1 6 0v3" />
-            </svg>
-            <span>Bag</span>
-          </button>
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={`Switch Camera Perspective (${formatKeyCode(keyBindings.cameraSwitch)})`}
+                title={`Switch Camera [${formatKeyCode(keyBindings.cameraSwitch)}]`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleCamera();
+                }}
+                className="h-8 sm:h-9 px-2 sm:px-2.5 flex items-center gap-1.5 text-[11px] sm:text-xs font-medium text-[#dde6ef] bg-[#0e1319]/85 hover:bg-[#1a222d] border border-white/12 cursor-pointer whitespace-nowrap"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
+                  <circle cx="12" cy="12" r="2.5" />
+                </svg>
+                <span className="font-mono-num">{hud.cameraMode === 'third' ? '3P' : '1P'}</span>
+              </button>
 
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label={muted ? 'Unmute Audio (M)' : 'Mute Audio (M)'}
-            title={muted ? 'Unmute [M]' : 'Mute [M]'}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onToggleMute();
-            }}
-            className="w-9 h-9 flex items-center justify-center text-[#dde6ef] bg-[#0e1319]/85 hover:bg-[#1a222d] border border-white/12 cursor-pointer"
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-              {muted ? <line x1="22" y1="9" x2="16" y2="15" /> : <path d="M15.5 8.5a5 5 0 0 1 0 7" />}
-            </svg>
-          </button>
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={`Open Inventory, Crafting and Weapon Workbench (${formatKeyCode(keyBindings.inventory)})`}
+                title={`Inventory & Workbench [${formatKeyCode(keyBindings.inventory)}]`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenInventory();
+                }}
+                className="h-8 sm:h-9 px-2 sm:px-2.5 flex items-center gap-1.5 text-[11px] sm:text-xs font-medium text-[#dde6ef] bg-[#0e1319]/85 hover:bg-[#1a222d] border border-white/12 cursor-pointer whitespace-nowrap"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <path d="M5 9h14l-1 11H6L5 9Z" />
+                  <path d="M9 9V6a3 3 0 0 1 6 0v3" />
+                </svg>
+                <span>Bag</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={muted ? 'Unmute Audio (M)' : 'Mute Audio (M)'}
+                title={muted ? 'Unmute [M]' : 'Mute [M]'}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleMute();
+                }}
+                className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center text-[#dde6ef] bg-[#0e1319]/85 hover:bg-[#1a222d] border border-white/12 cursor-pointer"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  {muted ? <line x1="22" y1="9" x2="16" y2="15" /> : <path d="M15.5 8.5a5 5 0 0 1 0 7" />}
+                </svg>
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -436,7 +594,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               e.currentTarget.blur();
               onPause();
             }}
-            className="w-9 h-9 flex items-center justify-center text-[#dde6ef] bg-[#0e1319]/85 hover:bg-[#1a222d] border border-white/12 cursor-pointer"
+            className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center text-[#dde6ef] bg-[#0e1319]/85 hover:bg-[#1a222d] border border-white/12 cursor-pointer"
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <line x1="9" y1="6" x2="9" y2="18" />
@@ -446,13 +604,23 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
 
         {/* Live Radar Minimap */}
-        <div className="hidden sm:block border border-white/15 bg-[#0a0e13]/90 p-0.5">
-          <canvas ref={minimapRef} width={116} height={116} className="block w-[116px] h-[116px]" />
-        </div>
+        {!minimalHud && (
+          <div className="hidden sm:block border border-white/15 bg-[#0a0e13]/90 p-0.5">
+            <canvas ref={minimapRef} width={116} height={116} className="block w-[116px] h-[116px]" />
+          </div>
+        )}
       </div>
 
-      {/* BOTTOM-LEFT CLUSTER: Survival Indicators & 4-Weapon Arsenal Strip */}
-      <div className="fixed bottom-4 left-4 md:bottom-5 md:left-6 w-64 bg-[#0c1016]/88 border border-white/12 p-3">
+      {/* BOTTOM-LEFT CLUSTER (Desktop) / COMPACT UPPER-LEFT STRIP (Mobile Touch Mode) */}
+      <div
+        className={`fixed ${
+          touchControlsActive
+            ? 'top-32 left-3 w-44 p-2 md:top-auto md:bottom-5 md:left-6 md:w-64 md:p-3'
+            : minimalHud
+              ? 'bottom-4 left-4 md:bottom-5 md:left-6 w-48 p-2.5'
+              : 'bottom-4 left-4 md:bottom-5 md:left-6 w-64 p-3'
+        } bg-[#0c1016]/88 border border-white/12`}
+      >
         {/* Health Bar with Ghost Drain */}
         <div className="flex items-baseline justify-between text-[11px] mb-1">
           <span className="uppercase tracking-wider text-[#9fb1c4] font-semibold">Health</span>
@@ -490,64 +658,95 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
         </div>
 
-        {/* Hunger, Temperature & Pulse Cell Count */}
-        <div className="flex items-center justify-between pt-2 pb-2 border-t border-white/10 text-[11px] text-[#9fb1c4]">
-          <div className="flex items-center gap-2 font-mono-num">
-            <span title="Hunger">FED {Math.round(hud.survival.hunger)}%</span>
-            <span aria-hidden="true">·</span>
-            <span title="Body Temperature">{hud.survival.temperature.toFixed(1)}°</span>
-          </div>
-          <span className="font-mono-num text-[#e09f3e] font-semibold">Cells {hud.ammo}</span>
-        </div>
-
-        {/* 4-Weapon Arsenal Selector with Upgrade Tiers */}
-        <div className="grid grid-cols-2 gap-1 pt-2 border-t border-white/10 pointer-events-auto">
-          {WEAPON_ORDER.map((wid) => {
-            const def = WEAPON_DEFS[wid];
-            const unlocked = hud.unlockedWeapons.includes(wid);
-            const equipped = hud.weaponId === wid;
-            const tier = hud.weaponUpgrades[wid] ?? 0;
-            return (
-              <button
-                key={wid}
-                type="button"
-                tabIndex={-1}
-                disabled={!unlocked}
-                title={
-                  unlocked
-                    ? `${def.name}${tier > 0 ? ` +${tier}` : ''} — ${def.role}`
-                    : 'Locked — Explore Sector 07 or Forgotten City to unlock'
-                }
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onSelectWeapon(wid);
-                }}
-                className={`px-2 py-1 text-[11px] font-medium text-left border transition-colors whitespace-nowrap flex items-center justify-between gap-1 ${
-                  equipped
-                    ? 'bg-[#1a2430] text-[#f4f8fc] border-[#e09f3e]'
-                    : unlocked
-                      ? 'bg-[#111720] text-[#9fb1c4] border-white/10 hover:text-white hover:border-white/25 cursor-pointer'
-                      : 'bg-[#0c1016] text-[#4b5a69] border-white/5 cursor-not-allowed'
-                }`}
-              >
-                <span className="truncate">
-                  <span
-                    className="inline-block w-1.5 h-1.5 mr-1.5 align-middle"
-                    style={{ backgroundColor: unlocked ? def.accentColor : '#334155' }}
-                  />
-                  {def.shortName}
+        {!minimalHud && (
+          <div className={touchControlsActive ? 'hidden md:block' : ''}>
+            {/* Hunger, Temperature, Combat Points & Pulse Cells */}
+            <div className="flex items-center justify-between pt-2 pb-1.5 border-t border-white/10 text-[11px] text-[#9fb1c4]">
+              <div className="flex items-center gap-1.5 font-mono-num">
+                <span title="Hunger">FED {Math.round(hud.survival.hunger)}%</span>
+                <span aria-hidden="true">·</span>
+                <span title="Combat Points earned from defeated enemies" className="text-[#5eead4] font-semibold">
+                  {hud.combatPoints} CP
                 </span>
-                {unlocked && tier > 0 && (
-                  <span className="font-mono-num text-[10px] font-bold text-[#5eead4] shrink-0">+{tier}</span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+              </div>
+              <span className="font-mono-num text-[#e09f3e] font-semibold">Cells {hud.ammo}</span>
+            </div>
+
+            {/* Active Weapon Durability Bar */}
+            <div className="pb-2">
+              <div className="flex items-center justify-between text-[10px] text-[#8d9fae] mb-1">
+                <span className="uppercase tracking-wider">{activeWeapon.shortName} Durability</span>
+                <span className="font-mono-num text-[#cbd5e1]">{Math.round(activeDurPct)}%</span>
+              </div>
+              <div className="h-1 bg-[#1c232c]">
+                <div
+                  className="h-full"
+                  style={{
+                    width: `${activeDurPct}%`,
+                    backgroundColor: activeDurPct < 25 ? '#ef4444' : '#5eead4',
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* 4-Weapon Arsenal Selector with Upgrade Tiers */}
+            <div className="grid grid-cols-2 gap-1 pt-2 border-t border-white/10 pointer-events-auto">
+              {WEAPON_ORDER.map((wid) => {
+                const def = WEAPON_DEFS[wid];
+                const unlocked = hud.unlockedWeapons.includes(wid);
+                const equipped = hud.weaponId === wid;
+                const tier = hud.weaponUpgrades[wid] ?? 0;
+                return (
+                  <button
+                    key={wid}
+                    type="button"
+                    tabIndex={-1}
+                    disabled={!unlocked}
+                    title={
+                      unlocked
+                        ? `${def.name}${tier > 0 ? ` +${tier}` : ''} — ${def.role}`
+                        : 'Locked — Explore Sector 07 or Forgotten City to unlock'
+                    }
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onSelectWeapon(wid);
+                    }}
+                    className={`px-2 py-1 text-[11px] font-medium text-left border transition-colors whitespace-nowrap flex items-center justify-between gap-1 ${
+                      equipped
+                        ? 'bg-[#1a2430] text-[#f4f8fc] border-[#e09f3e]'
+                        : unlocked
+                          ? 'bg-[#111720] text-[#9fb1c4] border-white/10 hover:text-white hover:border-white/25 cursor-pointer'
+                          : 'bg-[#0c1016] text-[#4b5a69] border-white/5 cursor-not-allowed'
+                    }`}
+                  >
+                    <span className="truncate">
+                      <span
+                        className="inline-block w-1.5 h-1.5 mr-1.5 align-middle"
+                        style={{ backgroundColor: unlocked ? def.accentColor : '#334155' }}
+                      />
+                      {def.shortName}
+                    </span>
+                    {unlocked && tier > 0 && (
+                      <span className="font-mono-num text-[10px] font-bold text-[#5eead4] shrink-0">+{tier}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* BOTTOM-CENTER: Contextual Interact Prompt, Subtitles & Echo Mode Strip */}
-      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2.5 max-w-xl w-[92vw] md:w-auto">
+      <div
+        className={`fixed ${
+          touchControlsActive
+            ? 'bottom-40 md:bottom-4'
+            : minimalHud
+              ? 'bottom-32 md:bottom-4'
+              : 'bottom-[242px] md:bottom-4'
+        } left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 max-w-xl w-[92vw] md:w-auto`}
+      >
         {hud.interactPrompt && (
           <button
             type="button"
@@ -591,8 +790,20 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
         )}
 
-        {hud.hasEchoDevice && (
-          <div className="pointer-events-auto flex items-center gap-1 p-1 bg-[#0c1016]/90 border border-white/12">
+        {hud.projectionTimer > 0 && (
+          <div className="w-64 bg-[#0b1318]/92 border border-[#2dd4bf]/55 px-3 py-1.5">
+            <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[#2dd4bf] mb-1">
+              <span>Echo Projection Active</span>
+              <span className="font-mono-num font-bold">{hud.projectionTimer.toFixed(1)}s</span>
+            </div>
+            <div className="h-1 bg-[#16252c]">
+              <div className="h-full bg-[#2dd4bf]" style={{ width: `${projectionPct}%` }} />
+            </div>
+          </div>
+        )}
+
+        {hud.hasEchoDevice && !minimalHud && (
+          <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 p-1 bg-[#0c1016]/90 border border-white/12">
             <button
               type="button"
               tabIndex={-1}
@@ -618,7 +829,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     e.currentTarget.blur();
                     onSelectEchoMode(m.mode);
                   }}
-                  className={`px-2.5 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap transition-colors ${
+                  className={`px-2 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap transition-colors ${
                     active ? 'bg-white/12 text-white' : 'text-[#8d9fae] hover:text-[#dde6ef]'
                   }`}
                   style={active ? { color: m.color } : undefined}
@@ -633,7 +844,7 @@ export const GameHud: React.FC<GameHudProps> = ({
       </div>
 
       {/* BOTTOM-RIGHT CLUSTER: Windows Custom Quick-Action Buttons */}
-      {showWindowsActionBar && (
+      {showWindowsActionBar && !minimalHud && (
         <div className="hidden md:flex fixed bottom-5 right-6 flex-col items-end gap-1.5 pointer-events-auto">
           <div className="flex items-center gap-3">
             {hud.blocking && (

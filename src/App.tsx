@@ -9,6 +9,8 @@ import {
   KeypadModal,
   MemoryAlterationModal,
   PauseModal,
+  SafehouseModal,
+  SaveSlotsModal,
   SettingsModal,
 } from './components/GameModals';
 import { TitleOverlay } from './components/TitleOverlay';
@@ -17,15 +19,18 @@ import { LastEchoEngine } from './game/engine';
 import {
   BASE_BACKPACK_CAPACITY,
   KEYBINDS_STORAGE_KEY,
-  SAVE_STORAGE_KEY,
   createInitialInventory,
   createInitialSurvival,
+  createInitialWeaponDurability,
+  createInitialWeaponStatUpgrades,
   createInitialWeaponUpgrades,
   createInitialWorldFlags,
   loadKeyBindings,
-  parseSaveFile,
 } from './game/rules';
-import type { GameSettings, HudSnapshot } from './game/types';
+import { getMostRecentSave, listSaveSlots } from './game/systems/SaveManager';
+import type { GameSettings, HudSnapshot, SaveSlotId, SaveSlotSummary } from './game/types';
+
+const SETTINGS_STORAGE_KEY = 'the_last_echo_settings_v2';
 
 const INITIAL_HUD: HudSnapshot = {
   phase: 'title',
@@ -41,18 +46,29 @@ const INITIAL_HUD: HudSnapshot = {
   weaponId: 'crowbar',
   unlockedWeapons: ['crowbar', 'pistol'],
   weaponUpgrades: createInitialWeaponUpgrades(),
+  weaponStatUpgrades: createInitialWeaponStatUpgrades(),
+  weaponDurability: createInitialWeaponDurability(),
+  combatPoints: 0,
   ammo: 8,
   crouching: false,
+  stealthStatus: 'exposed',
+  activeSafePointName: null,
+  nearestThreat: null,
   blocking: false,
   parryFlash: 0,
   flashlightOn: false,
   dashReady: true,
   hasEchoDevice: false,
   echoMode: 'off',
+  projectionTimer: 0,
+  projectionMaxTimer: 12,
   inventory: createInitialInventory(),
+  safehouseStash: {},
   backpackCapacity: BASE_BACKPACK_CAPACITY,
   worldFlags: createInitialWorldFlags(),
   bossStatus: null,
+  companionStatus: null,
+  worldEventBanner: null,
   gamepadConnected: false,
   interactPrompt: null,
   subtitle: null,
@@ -73,7 +89,45 @@ type ActiveModal =
   | 'settings'
   | 'journal'
   | 'memory_choice'
-  | 'ending_choice';
+  | 'ending_choice'
+  | 'safehouse'
+  | 'save_slots';
+
+function loadInitialSettings(): GameSettings {
+  const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+  let loadedKeys = loadKeyBindings(null);
+  let storedPartial: Partial<GameSettings> = {};
+  try {
+    loadedKeys = loadKeyBindings(localStorage.getItem(KEYBINDS_STORAGE_KEY));
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<GameSettings>;
+      if (parsed && typeof parsed === 'object') storedPartial = parsed;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+
+  return {
+    quality: storedPartial.quality ?? 'high',
+    mouseSensitivity: typeof storedPartial.mouseSensitivity === 'number' ? storedPartial.mouseSensitivity : 1.0,
+    touchAimSensitivity:
+      typeof storedPartial.touchAimSensitivity === 'number' ? storedPartial.touchAimSensitivity : 1.0,
+    touchButtonScale: typeof storedPartial.touchButtonScale === 'number' ? storedPartial.touchButtonScale : 1.0,
+    touchLayout: storedPartial.touchLayout ?? 'standard',
+    autoAim: typeof storedPartial.autoAim === 'boolean' ? storedPartial.autoAim : true,
+    haptics: typeof storedPartial.haptics === 'boolean' ? storedPartial.haptics : true,
+    minimalHud: typeof storedPartial.minimalHud === 'boolean' ? storedPartial.minimalHud : false,
+    subtitles: typeof storedPartial.subtitles === 'boolean' ? storedPartial.subtitles : true,
+    voicedLogs: typeof storedPartial.voicedLogs === 'boolean' ? storedPartial.voicedLogs : true,
+    invertY: typeof storedPartial.invertY === 'boolean' ? storedPartial.invertY : false,
+    muted: typeof storedPartial.muted === 'boolean' ? storedPartial.muted : false,
+    touchControls: typeof storedPartial.touchControls === 'boolean' ? storedPartial.touchControls : isMobile,
+    showWindowsActionBar:
+      typeof storedPartial.showWindowsActionBar === 'boolean' ? storedPartial.showWindowsActionBar : !isMobile,
+    keyBindings: loadedKeys,
+  };
+}
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
@@ -81,41 +135,32 @@ export default function App() {
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [settingsTab, setSettingsTab] = useState<'general' | 'controls'>('general');
-  const [hasSave, setHasSave] = useState<boolean>(() => {
-    try {
-      return Boolean(parseSaveFile(localStorage.getItem(SAVE_STORAGE_KEY)));
-    } catch {
-      return false;
-    }
-  });
-  const [settings, setSettings] = useState<GameSettings>(() => {
-    let loadedKeys = loadKeyBindings(null);
-    try {
-      loadedKeys = loadKeyBindings(localStorage.getItem(KEYBINDS_STORAGE_KEY));
-    } catch {
-      // Ignore storage errors
-    }
-    const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
-    return {
-      quality: 'high',
-      mouseSensitivity: 1.0,
-      subtitles: true,
-      voicedLogs: true,
-      invertY: false,
-      muted: false,
-      touchControls: isMobile,
-      showWindowsActionBar: !isMobile,
-      keyBindings: loadedKeys,
-    };
-  });
+  const [saveSlots, setSaveSlots] = useState<SaveSlotSummary[]>(() => listSaveSlots());
+  const [hasSave, setHasSave] = useState<boolean>(() => Boolean(getMostRecentSave()));
+  const [settings, setSettings] = useState<GameSettings>(() => loadInitialSettings());
 
   const activeModalRef = useRef<ActiveModal>(null);
   activeModalRef.current = activeModal;
 
-  const openModal = useCallback((modal: ActiveModal) => {
-    setActiveModal(modal);
-    engineRef.current?.setModalOpen(modal !== null);
+  const settingsRef = useRef<GameSettings>(settings);
+  settingsRef.current = settings;
+
+  const refreshSaveSlots = useCallback(() => {
+    const nextSlots = engineRef.current?.getSaveSlots() ?? listSaveSlots();
+    setSaveSlots(nextSlots);
+    setHasSave(Boolean(getMostRecentSave()));
   }, []);
+
+  const openModal = useCallback(
+    (modal: ActiveModal) => {
+      if (modal === 'save_slots') {
+        refreshSaveSlots();
+      }
+      setActiveModal(modal);
+      engineRef.current?.setModalOpen(modal !== null);
+    },
+    [refreshSaveSlots],
+  );
 
   const openSettingsModal = useCallback(
     (tab: 'general' | 'controls' = 'general') => {
@@ -124,6 +169,23 @@ export default function App() {
     },
     [openModal],
   );
+
+  const handleSettingsChange = useCallback((next: GameSettings) => {
+    setSettings(next);
+    settingsRef.current = next;
+    engineRef.current?.updateSettings(next);
+    try {
+      localStorage.setItem(KEYBINDS_STORAGE_KEY, JSON.stringify(next.keyBindings));
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const handleToggleMinimalHud = useCallback(() => {
+    const cur = settingsRef.current;
+    handleSettingsChange({ ...cur, minimalHud: !cur.minimalHud });
+  }, [handleSettingsChange]);
 
   // Mount WebGLRenderer & Three.js scene ONCE in isolated container ref
   useEffect(() => {
@@ -140,6 +202,8 @@ export default function App() {
         onOpenDialogue: () => setActiveModal('dialogue'),
         onOpenMemoryChoice: () => setActiveModal('memory_choice'),
         onOpenEndingChoice: () => setActiveModal('ending_choice'),
+        onOpenSafehouse: () => setActiveModal('safehouse'),
+        onToggleMinimalHud: () => handleToggleMinimalHud(),
         onToggleInventory: () => {
           const next = activeModalRef.current === 'inventory' ? null : 'inventory';
           setActiveModal(next);
@@ -151,7 +215,7 @@ export default function App() {
           engine.setModalOpen(next !== null);
         },
       },
-      settings,
+      settingsRef.current,
     );
     engineRef.current = engine;
 
@@ -167,20 +231,13 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSettingsChange = useCallback((next: GameSettings) => {
-    setSettings(next);
-    engineRef.current?.updateSettings(next);
-    try {
-      localStorage.setItem(KEYBINDS_STORAGE_KEY, JSON.stringify(next.keyBindings));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, []);
-
-  const handleSave = useCallback(() => {
-    const ok = engineRef.current?.saveGame();
-    if (ok) setHasSave(true);
-  }, []);
+  const handleSave = useCallback(
+    (slotId: SaveSlotId = 'autosave') => {
+      const ok = engineRef.current?.saveGame(slotId);
+      if (ok) refreshSaveSlots();
+    },
+    [refreshSaveSlots],
+  );
 
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-[#0b0e12]">
@@ -192,7 +249,7 @@ export default function App() {
       />
 
       {/* TITLE SCREEN */}
-      {hud.phase === 'title' && (
+      {hud.phase === 'title' && activeModal === null && (
         <TitleOverlay
           hasSave={hasSave}
           onNewGame={() => {
@@ -204,6 +261,7 @@ export default function App() {
             const ok = engineRef.current?.continueSavedGame();
             if (!ok) engineRef.current?.startNewGame();
           }}
+          onOpenSaveSlots={() => openModal('save_slots')}
           onOpenSettings={() => openSettingsModal('general')}
         />
       )}
@@ -216,6 +274,9 @@ export default function App() {
             muted={settings.muted}
             keyBindings={settings.keyBindings}
             showWindowsActionBar={settings.showWindowsActionBar}
+            minimalHud={settings.minimalHud}
+            touchControlsActive={settings.touchControls}
+            onToggleMinimalHud={handleToggleMinimalHud}
             onToggleCamera={() => engineRef.current?.toggleCameraMode()}
             onToggleEcho={() => engineRef.current?.toggleEchoVision()}
             onSelectEchoMode={(mode) => engineRef.current?.setEchoMode(mode)}
@@ -245,8 +306,14 @@ export default function App() {
           {settings.touchControls && activeModal === null && (
             <TouchControls
               hasEchoDevice={hud.hasEchoDevice}
+              buttonScale={settings.touchButtonScale}
+              layout={settings.touchLayout}
+              haptics={settings.haptics}
               onMove={(dx, dy) => engineRef.current?.setTouchMove(dx, dy)}
+              onLookDelta={(dyaw, dpitch) => engineRef.current?.applyTouchLook(dyaw, dpitch)}
               onAttack={() => engineRef.current?.triggerAttack()}
+              onParry={() => engineRef.current?.triggerBlockParryPulse()}
+              onJump={() => engineRef.current?.triggerJump()}
               onInteract={() => engineRef.current?.triggerInteract()}
               onToggleEcho={() => engineRef.current?.toggleEchoVision()}
               onToggleCrouch={() => engineRef.current?.toggleCrouch()}
@@ -256,24 +323,28 @@ export default function App() {
       )}
 
       {/* PAUSE MODAL */}
-      {hud.phase === 'paused' && activeModal !== 'settings' && activeModal !== 'journal' && (
-        <PauseModal
-          hud={hud}
-          onResume={() => engineRef.current?.resumeGame()}
-          onSave={handleSave}
-          onOpenJournal={() => openModal('journal')}
-          onOpenSettings={() => openSettingsModal('general')}
-          onRestart={() => {
-            openModal(null);
-            engineRef.current?.startNewGame();
-          }}
-          onTitle={() => {
-            openModal(null);
-            setHasSave(Boolean(parseSaveFile(localStorage.getItem(SAVE_STORAGE_KEY))));
-            engineRef.current?.returnToTitle();
-          }}
-        />
-      )}
+      {hud.phase === 'paused' &&
+        activeModal !== 'settings' &&
+        activeModal !== 'journal' &&
+        activeModal !== 'save_slots' && (
+          <PauseModal
+            hud={hud}
+            onResume={() => engineRef.current?.resumeGame()}
+            onSave={() => handleSave('autosave')}
+            onOpenSaveSlots={() => openModal('save_slots')}
+            onOpenJournal={() => openModal('journal')}
+            onOpenSettings={() => openSettingsModal('general')}
+            onRestart={() => {
+              openModal(null);
+              engineRef.current?.startNewGame();
+            }}
+            onTitle={() => {
+              openModal(null);
+              refreshSaveSlots();
+              engineRef.current?.returnToTitle();
+            }}
+          />
+        )}
 
       {/* ACT 2 FINALE / DEFEAT MODAL */}
       {hud.phase === 'gameover' && (
@@ -285,6 +356,7 @@ export default function App() {
           }}
           onTitle={() => {
             openModal(null);
+            refreshSaveSlots();
             engineRef.current?.returnToTitle();
           }}
         />
@@ -306,6 +378,8 @@ export default function App() {
           onUseItem={(itemId) => engineRef.current?.useItem(itemId)}
           onCraft={(recipeId) => engineRef.current?.craftItem(recipeId)}
           onUpgradeWeapon={(weaponId) => engineRef.current?.upgradeWeapon(weaponId)}
+          onUpgradeWeaponStat={(weaponId, stat) => engineRef.current?.upgradeWeaponStat(weaponId, stat)}
+          onRepairWeapon={(weaponId) => engineRef.current?.repairWeapon(weaponId)}
           onClose={() => openModal(null)}
         />
       )}
@@ -344,6 +418,53 @@ export default function App() {
         />
       )}
 
+      {activeModal === 'safehouse' && (
+        <SafehouseModal
+          hud={hud}
+          onRepairSafehouse={() => {
+            engineRef.current?.repairSafehouse();
+            refreshSaveSlots();
+          }}
+          onRestAndSave={() => {
+            engineRef.current?.restAtSafehouse();
+            refreshSaveSlots();
+          }}
+          onUpgradeEcho={() => {
+            engineRef.current?.upgradeEchoDevice();
+            refreshSaveSlots();
+          }}
+          onStashItem={(itemId) => engineRef.current?.stashItemToSafehouse(itemId)}
+          onWithdrawItem={(itemId) => engineRef.current?.withdrawItemFromSafehouse(itemId)}
+          onClose={() => openModal(null)}
+        />
+      )}
+
+      {activeModal === 'save_slots' && (
+        <SaveSlotsModal
+          slots={saveSlots}
+          canSaveCurrent={hud.phase === 'playing' || hud.phase === 'paused'}
+          onSaveToSlot={(slotId) => handleSave(slotId)}
+          onLoadSlot={(slotId) => {
+            engineRef.current?.loadGameFromSlot(slotId);
+            refreshSaveSlots();
+          }}
+          onDeleteSlot={(slotId) => {
+            engineRef.current?.deleteSlot(slotId);
+            refreshSaveSlots();
+          }}
+          onExportSlot={(slotId) => engineRef.current?.exportSlotJson(slotId) ?? ''}
+          onImportJson={(raw, targetSlot) => {
+            const res = engineRef.current?.importSaveFromJson(raw, targetSlot) ?? {
+              ok: false,
+              error: 'Engine unavailable.',
+            };
+            if (res.ok) refreshSaveSlots();
+            return res;
+          }}
+          onClose={() => openModal(null)}
+        />
+      )}
+
       {activeModal === 'settings' && (
         <SettingsModal
           settings={settings}
@@ -358,4 +479,3 @@ export default function App() {
     </main>
   );
 }
-

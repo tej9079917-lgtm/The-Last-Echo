@@ -9,6 +9,7 @@ import type {
   EnemyAiState,
   EnemyKind,
   InventoryItemDef,
+  InvestigationClueDef,
   ItemId,
   KeyBindings,
   MissionStage,
@@ -19,6 +20,8 @@ import type {
   SurvivalStats,
   WeaponDef,
   WeaponId,
+  WeaponStatKey,
+  WeaponStatLevels,
   WeatherKind,
   WorldFlags,
 } from './types';
@@ -29,6 +32,11 @@ export const KEYBINDS_STORAGE_KEY = 'the_last_echo_keys_v1';
 export const BASE_BACKPACK_CAPACITY = 8;
 export const UPGRADED_BACKPACK_CAPACITY = 12;
 export const MAX_WEAPON_UPGRADE_LEVEL = 3;
+export const MAX_STAT_UPGRADE_LEVEL = 5;
+export const MAX_ECHO_UPGRADE_LEVEL = 3;
+export const SAFEHOUSE_REPAIR_COST = { metal_scrap: 2, energy_crystal: 1 };
+export const PLAYER_DAMAGE_IFRAMES = 1.2;
+export const MAX_SINGLE_HIT_DAMAGE = 22;
 
 export const WEATHER_ORDER: WeatherKind[] = [
   'clear_dusk',
@@ -186,7 +194,39 @@ export const STORY_LOGS: StoryLogDef[] = [
     author: 'Eve · Zero-Point Vault',
     region: 'echo_vault',
     summary: 'Final memory preserved inside the Echo Core Chamber.',
-    body: 'I waited by the apartment window until the sky turned silver. Inside the Core, everyone is still dreaming—you can bring them home, join us inside the lattice, or break the lock forever.',
+    body: 'I waited by the apartment window until the sky turned silver. Only now I realize those were never just one girl’s memories—I remember your footsteps in Sector 07 before you even woke up.',
+  },
+  {
+    id: 'log_06_tunnel',
+    title: '06. Maintenance Tunnel Resonance Leak',
+    author: 'Dr. Anya Rostova · Sub-Level Conduit',
+    region: 'underground_tunnel',
+    summary: 'Evidence that Echo memory streams flow backward as well as forward.',
+    body: 'We sealed the East Plaza maintenance tunnel after the Projection relays began echoing events twenty-four hours before they occurred. The entity calling itself Eve is stitching memories from dozens of survivors—and from futures that have not happened yet.',
+  },
+];
+
+export const EVE_INVESTIGATION_CLUES: InvestigationClueDef[] = [
+  {
+    id: 'clue_hospital_tag',
+    title: 'Clue I · Mismatched Wristband Signatures',
+    location: 'Old Relay Safehouse · West Plaza',
+    summary: 'Three different childhood records share Eve’s vocal cadence.',
+    body: 'Recovered municipal archives show no single child named Eve lived in the West Apartments. Her voiceprint is a composite stitched from three separate Day Zero residents—a daughter, a violinist, and an ICU patient.',
+  },
+  {
+    id: 'clue_neural_splice',
+    title: 'Clue II · Recursive Memory Loom',
+    location: 'Underground Maintenance Tunnel · East Plaza',
+    summary: 'The Echo lattice merges unresolved grief into a single guide.',
+    body: 'Sub-level telemetry proves the Zero-Point Core could not hold nine billion isolated minds without fracturing, so it braided overlapping hopes into a singular persona: Eve.',
+  },
+  {
+    id: 'clue_future_timestamp',
+    title: 'Clue III · Impossible Future Timestamp',
+    location: 'Broadcast Spire Balcony / Projection Cache',
+    summary: 'Eve recorded a memory of Subject 07’s final choice before it happened.',
+    body: 'Dated 19 hours AFTER Subject 07 awakened: Eve’s audio imprint describes you defeating the Spire Guardian and standing at the Zero-Point Core. Eve does not merely echo the past—she remembers what you have not yet done.',
   },
 ];
 
@@ -348,6 +388,16 @@ export const MARCUS_DIALOGUE_CHOICES: DialogueChoice[] = [
     grantAmmo: 3,
   },
   {
+    id: 'recruit_marcus',
+    label: 'Ask Marcus to watch your back through the Forgotten City',
+    effectHint: 'Companion · Marcus joins you in combat and exploration',
+    trustDelta: 1,
+    responseSpeaker: 'Marcus',
+    responseText:
+      'Alright—if you are heading for the Spire and that old Relay Safehouse, two pulse rifles beat one. Keep moving, I will cover your flank and call out Watchers.',
+    recruitCompanion: true,
+  },
+  {
     id: 'demand_answers',
     label: 'Demand to know who Subject 07 is',
     effectHint: 'Guarded · Reduces Trust',
@@ -411,12 +461,212 @@ export function computeWeaponDamage(
   enemyKind: EnemyKind,
   upgradeLevel = 0,
   isHeavy = false,
+  durabilityRatio = 1,
 ): number {
   const def = WEAPON_DEFS[weaponId];
   const mult = enemyKind === 'hollow' ? def.hollowBonusMultiplier : 1.0;
-  const upgradeMult = 1 + Math.max(0, Math.min(MAX_WEAPON_UPGRADE_LEVEL, upgradeLevel)) * 0.22;
+  const clampedUpgrade = Math.max(0, Math.min(MAX_STAT_UPGRADE_LEVEL + MAX_WEAPON_UPGRADE_LEVEL, upgradeLevel));
+  const upgradeMult = 1 + clampedUpgrade * 0.22;
   const heavyMult = isHeavy ? 1.75 : 1.0;
-  return Math.round(def.damage * mult * upgradeMult * heavyMult);
+  const wearMult = durabilityRatio <= 0.05 ? 0.65 : durabilityRatio < 0.25 ? 0.85 : 1.0;
+  return Math.round(def.damage * mult * upgradeMult * heavyMult * wearMult);
+}
+
+export function computeWeaponRange(weaponId: WeaponId, rangeLevel = 0): number {
+  const def = WEAPON_DEFS[weaponId];
+  const lvl = Math.max(0, Math.min(MAX_STAT_UPGRADE_LEVEL, rangeLevel));
+  const mult = def.kind === 'melee' ? 1 + lvl * 0.14 : 1 + lvl * 0.18;
+  return Math.round(def.range * mult * 10) / 10;
+}
+
+export function computeWeaponMaxDurability(weaponId: WeaponId, durabilityLevel = 0): number {
+  const def = WEAPON_DEFS[weaponId];
+  const base = def.kind === 'melee' ? 100 : 120;
+  const lvl = Math.max(0, Math.min(MAX_STAT_UPGRADE_LEVEL, durabilityLevel));
+  return base + lvl * 28;
+}
+
+export function computeDurabilityWear(weaponId: WeaponId, durabilityLevel = 0, isHeavy = false): number {
+  const lvl = Math.max(0, Math.min(MAX_STAT_UPGRADE_LEVEL, durabilityLevel));
+  const baseWear = WEAPON_DEFS[weaponId].kind === 'melee' ? (isHeavy ? 4.5 : 2.6) : 2.2;
+  return Math.max(0.8, baseWear * (1 - lvl * 0.12));
+}
+
+export function getWeaponStatUpgradeCost(stat: WeaponStatKey, currentLevel: number): number {
+  const base = stat === 'damage' ? 25 : stat === 'range' ? 20 : 18;
+  return base + Math.max(0, currentLevel) * 18;
+}
+
+export function getWeaponRepairCost(currentDurability: number, maxDurability: number): number {
+  const missing = Math.max(0, maxDurability - currentDurability);
+  if (missing <= 1) return 0;
+  return Math.max(8, Math.ceil((missing / Math.max(1, maxDurability)) * 24));
+}
+
+export function createInitialWeaponStatUpgrades(): Record<WeaponId, WeaponStatLevels> {
+  return {
+    crowbar: { damage: 0, range: 0, durability: 0 },
+    plasma_blade: { damage: 0, range: 0, durability: 0 },
+    pistol: { damage: 0, range: 0, durability: 0 },
+    arc_rifle: { damage: 0, range: 0, durability: 0 },
+  };
+}
+
+export function createInitialWeaponDurability(): Record<WeaponId, number> {
+  return {
+    crowbar: computeWeaponMaxDurability('crowbar', 0),
+    plasma_blade: computeWeaponMaxDurability('plasma_blade', 0),
+    pistol: computeWeaponMaxDurability('pistol', 0),
+    arc_rifle: computeWeaponMaxDurability('arc_rifle', 0),
+  };
+}
+
+export function applyWeaponStatUpgrade(params: {
+  combatPoints: number;
+  weaponId: WeaponId;
+  stat: WeaponStatKey;
+  unlockedWeapons: WeaponId[];
+  weaponStatUpgrades: Record<WeaponId, WeaponStatLevels>;
+  weaponDurability: Record<WeaponId, number>;
+}): {
+  success: boolean;
+  combatPoints: number;
+  weaponStatUpgrades: Record<WeaponId, WeaponStatLevels>;
+  weaponDurability: Record<WeaponId, number>;
+  cost: number;
+} {
+  const current = params.weaponStatUpgrades[params.weaponId] ?? { damage: 0, range: 0, durability: 0 };
+  const lvl = current[params.stat] ?? 0;
+  const cost = getWeaponStatUpgradeCost(params.stat, lvl);
+  if (
+    !params.unlockedWeapons.includes(params.weaponId) ||
+    lvl >= MAX_STAT_UPGRADE_LEVEL ||
+    params.combatPoints < cost
+  ) {
+    return {
+      success: false,
+      combatPoints: params.combatPoints,
+      weaponStatUpgrades: params.weaponStatUpgrades,
+      weaponDurability: params.weaponDurability,
+      cost,
+    };
+  }
+  const nextStats: Record<WeaponId, WeaponStatLevels> = {
+    ...params.weaponStatUpgrades,
+    [params.weaponId]: {
+      ...current,
+      [params.stat]: lvl + 1,
+    },
+  };
+  const nextDurability: Record<WeaponId, number> = { ...params.weaponDurability };
+  if (params.stat === 'durability') {
+    nextDurability[params.weaponId] = computeWeaponMaxDurability(params.weaponId, lvl + 1);
+  }
+  return {
+    success: true,
+    combatPoints: params.combatPoints - cost,
+    weaponStatUpgrades: nextStats,
+    weaponDurability: nextDurability,
+    cost,
+  };
+}
+
+export function repairWeaponDurability(params: {
+  combatPoints: number;
+  weaponId: WeaponId;
+  weaponStatUpgrades: Record<WeaponId, WeaponStatLevels>;
+  weaponDurability: Record<WeaponId, number>;
+}): {
+  success: boolean;
+  combatPoints: number;
+  weaponDurability: Record<WeaponId, number>;
+  cost: number;
+} {
+  const durLvl = params.weaponStatUpgrades[params.weaponId]?.durability ?? 0;
+  const maxDur = computeWeaponMaxDurability(params.weaponId, durLvl);
+  const curDur = params.weaponDurability[params.weaponId] ?? maxDur;
+  const cost = getWeaponRepairCost(curDur, maxDur);
+  if (cost <= 0 || params.combatPoints < cost) {
+    return {
+      success: false,
+      combatPoints: params.combatPoints,
+      weaponDurability: params.weaponDurability,
+      cost,
+    };
+  }
+  return {
+    success: true,
+    combatPoints: params.combatPoints - cost,
+    weaponDurability: {
+      ...params.weaponDurability,
+      [params.weaponId]: maxDur,
+    },
+    cost,
+  };
+}
+
+export interface EnemyKillReward {
+  points: number;
+  ammo: number;
+  bonusItem?: ItemId;
+  unlockWeapon?: WeaponId;
+}
+
+export function computeEnemyKillReward(
+  kind: EnemyKind,
+  unlockedWeapons: WeaponId[],
+): EnemyKillReward {
+  const cfg = ENEMY_ARCHETYPES[kind];
+  let unlockWeapon: WeaponId | undefined;
+  let bonusItem: ItemId | undefined;
+  if (kind === 'hollow' && !unlockedWeapons.includes('plasma_blade')) {
+    unlockWeapon = 'plasma_blade';
+  } else if (kind === 'guardian' && !unlockedWeapons.includes('arc_rifle')) {
+    unlockWeapon = 'arc_rifle';
+  } else if (kind === 'stalker') {
+    bonusItem = 'metal_scrap';
+  } else if (kind === 'watcher') {
+    bonusItem = 'energy_crystal';
+  } else if (kind === 'hollow') {
+    bonusItem = 'energy_crystal';
+  } else if (kind === 'guardian') {
+    bonusItem = 'medkit';
+  }
+  return {
+    points: cfg.pointsReward,
+    ammo: cfg.ammoDrop,
+    bonusItem,
+    unlockWeapon,
+  };
+}
+
+export function applyMitigatedPlayerDamage(params: {
+  currentHealth: number;
+  rawDamage: number;
+  damageIframes: number;
+}): {
+  appliedDamage: number;
+  nextHealth: number;
+  nextIframes: number;
+} {
+  if (params.damageIframes > 0 || params.rawDamage <= 0) {
+    return {
+      appliedDamage: 0,
+      nextHealth: params.currentHealth,
+      nextIframes: params.damageIframes,
+    };
+  }
+  const capped = Math.min(MAX_SINGLE_HIT_DAMAGE, Math.max(1, Math.round(params.rawDamage)));
+  let nextHealth = Math.max(0, params.currentHealth - capped);
+  // Grit protection: never one-shot from healthy (>28 HP) down to 0
+  if (params.currentHealth > 28 && nextHealth <= 0) {
+    nextHealth = 8;
+  }
+  return {
+    appliedDamage: params.currentHealth - nextHealth,
+    nextHealth,
+    nextIframes: PLAYER_DAMAGE_IFRAMES,
+  };
 }
 
 export function computeWeaponCooldown(weaponId: WeaponId, upgradeLevel = 0): number {
@@ -565,6 +815,9 @@ export function createInitialPlayer(): PlayerSnapshot {
     weaponId: 'crowbar',
     unlockedWeapons: ['crowbar', 'pistol'],
     weaponUpgrades: createInitialWeaponUpgrades(),
+    weaponStatUpgrades: createInitialWeaponStatUpgrades(),
+    weaponDurability: createInitialWeaponDurability(),
+    combatPoints: 0,
     ammo: 8,
     crouching: false,
     flashlightOn: false,
@@ -583,17 +836,27 @@ export function createInitialWorldFlags(): WorldFlags {
     watchedEveMemory: false,
     watchedArchitectFracture: false,
     memoryChoice: 'none',
+    pastArmoryOpened: false,
+    pastPowerRerouted: false,
+    pastTunnelReleased: false,
+    echoAlterations: [],
+    safehouseRepaired: false,
+    tunnelGateOpened: false,
     marcusTrust: 0,
     marcusSpoken: false,
     marcusHelped: false,
+    marcusFollowing: false,
+    echoUpgradeLevel: 0,
     bossDefeated: false,
     radioActivated: false,
     vaultUnlocked: false,
     endingChosen: null,
     fracturesFound: 0,
     enemiesDefeated: 0,
+    worldEventsTriggered: 0,
     collectedPickupIds: [],
     discoveredLogIds: [],
+    investigationClues: [],
   };
 }
 
@@ -757,23 +1020,33 @@ export function tickSurvival(
   const targetTemp =
     opts.region === 'facility'
       ? 36.7
-      : opts.region === 'echo_vault'
-        ? 36.4
-        : isRainy
-          ? 35.4
-          : 36.2;
+      : opts.region === 'safehouse'
+        ? 36.8
+        : opts.region === 'underground_tunnel'
+          ? 36.1
+          : opts.region === 'echo_vault'
+            ? 36.4
+            : isRainy
+              ? 35.4
+              : 36.2;
   next.temperature += (targetTemp - next.temperature) * Math.min(1, clampedDt * 0.45);
 
   let echoDepleted = false;
   if (opts.echoMode !== 'off') {
-    const drain = opts.echoMode === 'memory' || opts.echoMode === 'resonance' ? 4.8 : 2.8;
+    const drain =
+      opts.echoMode === 'projection'
+        ? 5.6
+        : opts.echoMode === 'memory' || opts.echoMode === 'resonance'
+          ? 4.8
+          : 2.8;
     next.echoEnergy = Math.max(0, next.echoEnergy - drain * clampedDt);
     if (next.echoEnergy <= 0.1) {
       next.echoEnergy = 0;
       echoDepleted = true;
     }
   } else {
-    next.echoEnergy = Math.min(next.maxEchoEnergy, next.echoEnergy + 7.5 * clampedDt);
+    const regen = opts.region === 'safehouse' ? 14.0 : 7.5;
+    next.echoEnergy = Math.min(next.maxEchoEnergy, next.echoEnergy + regen * clampedDt);
   }
 
   return { stats: next, echoDepleted };
@@ -986,8 +1259,8 @@ export function getContextualHelp(stage: MissionStage, flags: WorldFlags): Conte
 export function resolveEndingOutcome(endingId: EndingId, flags: WorldFlags): EndingOutcome {
   if (endingId === 'restore_humanity') {
     const marcusNote =
-      flags.marcusTrust >= 1
-        ? ' Outside, Marcus stands ready beside the Spire beacons to guide the first wave of returning survivors.'
+      flags.marcusFollowing || flags.marcusTrust >= 1
+        ? ' Beside the Spire beacons, Marcus stands ready to guide the first wave of returning survivors.'
         : ' Across the empty skyline, cryo-chambers stir awake for the first time in decades.';
     return {
       id: 'restore_humanity',
@@ -1009,6 +1282,16 @@ export function resolveEndingOutcome(endingId: EndingId, flags: WorldFlags): End
       accentColor: '#38bdf8',
     };
   }
+  if (endingId === 'rewrite_timeline') {
+    const clueCount = flags.investigationClues.length;
+    return {
+      id: 'rewrite_timeline',
+      title: 'Ending IV · The Unwritten Future',
+      subtitle: 'Eve’s Composite Paradox Unlocked',
+      epilogue: `Armed with ${clueCount} pieces of Eve’s composite-memory investigation, Subject 07 realizes Eve was never a relic of Day Zero—she is a chorus echoing backward from a timeline that has not happened yet. Together, you project a third path beyond both preservation and collapse, letting humanity awaken with the wisdom of what is still to come.`,
+      accentColor: '#a78bfa',
+    };
+  }
   const fractureNote =
     flags.fracturesFound >= 2
       ? ' Armed with both Reality Fractures, you expose every hidden layer of Project Zero Point before the final pulse shatters the spire.'
@@ -1025,9 +1308,15 @@ export function resolveEndingOutcome(endingId: EndingId, flags: WorldFlags): End
 export function groundHeightAt(
   x: number,
   z: number,
-  opts?: { currentY?: number; bridgeRestored?: boolean },
+  opts?: { currentY?: number; bridgeRestored?: boolean; projectionActive?: boolean },
 ): number {
   const curY = opts?.currentY ?? 0;
+
+  // Echo Projection [5]: Temporary hard-light ramp up to the Safehouse Roof / West Balcony
+  if (opts?.projectionActive && x >= -15.5 && x <= -11.5 && z >= -57.5 && z <= -50.8) {
+    const t = Math.max(0, Math.min(1, (z + 57.5) / 6.7));
+    return 1.8 + t * 3.6;
+  }
 
   // Elevated Walkable Decks (West Apartment Balcony, East Overpass, & Reconstructed Echo Skybridge)
   if (curY >= 4.1) {
@@ -1043,6 +1332,20 @@ export function groundHeightAt(
     if (opts?.bridgeRestored && x >= -10.4 && x <= 10.4 && z >= -50.6 && z <= -46.4) {
       return 5.4;
     }
+  }
+
+  // Underground Maintenance Tunnel (East Plaza sub-level: x in [13.5..24.5], z in [-73..-54])
+  if (x >= 13.5 && x <= 24.5 && z >= -73 && z <= -54) {
+    if (x < 17.5) {
+      const t = Math.max(0, Math.min(1, (x - 13.5) / 4.0));
+      return 1.8 * (1 - t); // Smooth ramp down from 1.8 -> 0.0
+    }
+    return 0;
+  }
+
+  // Forgotten City Safehouse floor (flat interior slab at y = 1.85)
+  if (x >= -19.5 && x <= -11.5 && z >= -68.5 && z <= -58.5) {
+    return 1.85;
   }
 
   // Sector 07 Lab interior
@@ -1137,7 +1440,10 @@ export interface EnemyArchetypeConfig {
   detectRange: number;
   attackRange: number;
   telegraphDuration: number;
+  recoveryDuration: number;
   damage: number;
+  pointsReward: number;
+  ammoDrop: number;
   respondsToNoise: boolean;
 }
 
@@ -1146,44 +1452,56 @@ export const ENEMY_ARCHETYPES: Record<EnemyKind, EnemyArchetypeConfig> = {
     kind: 'stalker',
     name: 'Echo Stalker',
     maxHp: 70,
-    speed: 4.3,
+    speed: 3.7,
     detectRange: 13.5,
-    attackRange: 2.3,
-    telegraphDuration: 0.48,
-    damage: 18,
+    attackRange: 2.35,
+    telegraphDuration: 0.85,
+    recoveryDuration: 2.1,
+    damage: 10,
+    pointsReward: 30,
+    ammoDrop: 4,
     respondsToNoise: true,
   },
   watcher: {
     kind: 'watcher',
     name: 'Watcher Sentinel',
     maxHp: 55,
-    speed: 3.1,
-    detectRange: 17.0,
-    attackRange: 11.5,
-    telegraphDuration: 0.62,
-    damage: 14,
+    speed: 2.8,
+    detectRange: 16.5,
+    attackRange: 10.5,
+    telegraphDuration: 1.05,
+    recoveryDuration: 2.5,
+    damage: 8,
+    pointsReward: 35,
+    ammoDrop: 5,
     respondsToNoise: false,
   },
   hollow: {
     kind: 'hollow',
     name: 'Memory Hollow',
     maxHp: 60,
-    speed: 3.7,
-    detectRange: 14.5,
+    speed: 3.25,
+    detectRange: 14.0,
     attackRange: 2.6,
-    telegraphDuration: 0.52,
-    damage: 16,
+    telegraphDuration: 0.9,
+    recoveryDuration: 2.2,
+    damage: 11,
+    pointsReward: 40,
+    ammoDrop: 5,
     respondsToNoise: false,
   },
   guardian: {
     kind: 'guardian',
     name: 'Spire Guardian · Alpha Sentinel',
-    maxHp: 220,
-    speed: 3.5,
-    detectRange: 19.0,
-    attackRange: 4.4,
-    telegraphDuration: 0.68,
-    damage: 24,
+    maxHp: 210,
+    speed: 3.1,
+    detectRange: 18.5,
+    attackRange: 4.3,
+    telegraphDuration: 1.1,
+    recoveryDuration: 2.65,
+    damage: 14,
+    pointsReward: 120,
+    ammoDrop: 10,
     respondsToNoise: false,
   },
 };
@@ -1253,22 +1571,58 @@ export function parseSaveFile(raw: string | null): SaveFileV1 | null {
         ...createInitialWeaponUpgrades(),
         ...(parsed.player.weaponUpgrades ?? {}),
       },
+      weaponStatUpgrades: {
+        ...createInitialWeaponStatUpgrades(),
+        ...(parsed.player.weaponStatUpgrades ?? {}),
+      },
+      weaponDurability: {
+        ...createInitialWeaponDurability(),
+        ...(parsed.player.weaponDurability ?? {}),
+      },
+      combatPoints: typeof parsed.player.combatPoints === 'number' ? parsed.player.combatPoints : 0,
       flashlightOn: Boolean(parsed.player.flashlightOn),
     };
+    const rawAlterations = Array.isArray(parsed.worldFlags.echoAlterations)
+      ? parsed.worldFlags.echoAlterations
+      : [];
+    const mergedAlterations = new Set(rawAlterations);
+    if (parsed.worldFlags.pastArmoryOpened) mergedAlterations.add('armory_door_opened');
+    if (parsed.worldFlags.pastPowerRerouted) mergedAlterations.add('power_grid_rerouted');
+    if (parsed.worldFlags.pastTunnelReleased || parsed.worldFlags.tunnelGateOpened) {
+      mergedAlterations.add('tunnel_seal_released');
+    }
+    if (parsed.worldFlags.memoryChoice === 'bridge_restored') mergedAlterations.add('bridge_restored');
+    if (parsed.worldFlags.memoryChoice === 'anomalies_suppressed') {
+      mergedAlterations.add('anomalies_suppressed');
+    }
     const hydratedFlags: WorldFlags = {
       ...createInitialWorldFlags(),
       ...parsed.worldFlags,
       memoryChoice: parsed.worldFlags.memoryChoice ?? 'none',
+      pastArmoryOpened: Boolean(parsed.worldFlags.pastArmoryOpened),
+      pastPowerRerouted: Boolean(parsed.worldFlags.pastPowerRerouted),
+      pastTunnelReleased: Boolean(parsed.worldFlags.pastTunnelReleased),
+      echoAlterations: Array.from(mergedAlterations),
       endingChosen: parsed.worldFlags.endingChosen ?? null,
+      safehouseRepaired: Boolean(parsed.worldFlags.safehouseRepaired),
+      tunnelGateOpened: Boolean(parsed.worldFlags.tunnelGateOpened),
+      marcusFollowing: Boolean(parsed.worldFlags.marcusFollowing),
+      echoUpgradeLevel: typeof parsed.worldFlags.echoUpgradeLevel === 'number' ? parsed.worldFlags.echoUpgradeLevel : 0,
+      worldEventsTriggered:
+        typeof parsed.worldFlags.worldEventsTriggered === 'number' ? parsed.worldFlags.worldEventsTriggered : 0,
       collectedPickupIds: Array.isArray(parsed.worldFlags.collectedPickupIds)
         ? parsed.worldFlags.collectedPickupIds
         : [],
       discoveredLogIds: Array.isArray(parsed.worldFlags.discoveredLogIds)
         ? parsed.worldFlags.discoveredLogIds
         : [],
+      investigationClues: Array.isArray(parsed.worldFlags.investigationClues)
+        ? parsed.worldFlags.investigationClues
+        : [],
     };
     return {
       ...(parsed as SaveFileV1),
+      safehouseStash: parsed.safehouseStash ?? {},
       player: hydratedPlayer,
       worldFlags: hydratedFlags,
     };

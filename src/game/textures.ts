@@ -5,9 +5,13 @@ export interface ProceduralTexturePack {
   labFloorBump: THREE.CanvasTexture;
   labFloorRough: THREE.CanvasTexture;
   labWallMap: THREE.CanvasTexture;
+  labWallBump: THREE.CanvasTexture;
   cityGroundMap: THREE.CanvasTexture;
   cityGroundBump: THREE.CanvasTexture;
   ruinMasonryMap: THREE.CanvasTexture;
+  ruinMasonryBump: THREE.CanvasTexture;
+  armorBump: THREE.CanvasTexture;
+  fabricBump: THREE.CanvasTexture;
   skyDomeMap: THREE.CanvasTexture;
   steelDoorMap: THREE.CanvasTexture;
   contactShadowMap: THREE.CanvasTexture;
@@ -145,6 +149,33 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     lwCtx.fillRect(Math.random() * 512, Math.random() * 512, 3, 6);
   }
 
+  // 2b. Lab Wall Bump Map (recessed panel seams, horizontal ribs & rivets)
+  const [labWallBumpC, lwbCtx] = makeCanvas(256);
+  lwbCtx.fillStyle = '#8a8a8a';
+  lwbCtx.fillRect(0, 0, 256, 256);
+  lwbCtx.fillStyle = '#525252';
+  lwbCtx.fillRect(0, 156, 256, 6);
+  lwbCtx.strokeStyle = '#1c1c1c';
+  lwbCtx.lineWidth = 3;
+  for (let x = 0; x <= 256; x += 64) {
+    lwbCtx.beginPath();
+    lwbCtx.moveTo(x, 0);
+    lwbCtx.lineTo(x, 256);
+    lwbCtx.stroke();
+  }
+  lwbCtx.fillStyle = '#d0d0d0';
+  for (let x = 8; x < 256; x += 64) {
+    lwbCtx.fillRect(x, 12, 3, 3);
+    lwbCtx.fillRect(x + 44, 12, 3, 3);
+    lwbCtx.fillRect(x, 174, 3, 3);
+    lwbCtx.fillRect(x + 44, 174, 3, 3);
+  }
+  for (let i = 0; i < 1600; i++) {
+    const v = 112 + Math.floor(Math.random() * 44);
+    lwbCtx.fillStyle = `rgb(${v},${v},${v})`;
+    lwbCtx.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
+  }
+
   // 3. Reclaimed Forgotten City Asphalt & Moss Terrain
   const [cityC, cCtx] = makeCanvas(512);
   cCtx.fillStyle = '#3c433e';
@@ -202,6 +233,55 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     const moss = y > 280 && Math.random() < 0.35;
     mCtx.fillStyle = moss ? 'rgba(56, 86, 52, 0.55)' : 'rgba(36, 41, 46, 0.35)';
     mCtx.fillRect(x, y, 4, 5);
+  }
+
+  // 4b. Ruined Masonry Deep Mortar & Cracked Concrete Bump Map
+  const [masonryBumpC, mbCtx] = makeCanvas(256);
+  mbCtx.fillStyle = '#929292';
+  mbCtx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 32) {
+    mbCtx.fillStyle = '#242424';
+    mbCtx.fillRect(0, y, 256, 3);
+    for (let x = (y % 64 === 0 ? 0 : 32); x < 256; x += 64) {
+      mbCtx.fillRect(x, y, 3, 32);
+    }
+  }
+  for (let i = 0; i < 2200; i++) {
+    const v = 90 + Math.floor(Math.random() * 80);
+    mbCtx.fillStyle = `rgb(${v},${v},${v})`;
+    mbCtx.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
+  }
+
+  // 4c. Brushed Forged Armor Micro-Scratch Bump Map
+  const [armorBumpC, abCtx] = makeCanvas(256);
+  abCtx.fillStyle = '#808080';
+  abCtx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 2) {
+    const v = 110 + Math.floor(Math.random() * 38);
+    abCtx.fillStyle = `rgb(${v},${v},${v})`;
+    abCtx.fillRect(0, y, 256, 1);
+  }
+  abCtx.strokeStyle = '#3c3c3c';
+  abCtx.lineWidth = 1;
+  for (let s = 0; s < 24; s++) {
+    const sx = Math.random() * 256;
+    const sy = Math.random() * 256;
+    abCtx.beginPath();
+    abCtx.moveTo(sx, sy);
+    abCtx.lineTo(sx + (Math.random() - 0.5) * 46, sy + (Math.random() - 0.5) * 18);
+    abCtx.stroke();
+  }
+
+  // 4d. Woven Tactical Fabric & Leather Grain Bump Map
+  const [fabricBumpC, fbCtx] = makeCanvas(128);
+  fbCtx.fillStyle = '#7e7e7e';
+  fbCtx.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < 128; y += 4) {
+    for (let x = 0; x < 128; x += 4) {
+      const bright = ((x + y) / 4) % 2 === 0;
+      fbCtx.fillStyle = bright ? '#989898' : '#646464';
+      fbCtx.fillRect(x, y, 2, 2);
+    }
   }
 
   // 5. Procedural Atmospheric Twilight Sky Dome (Forgotten City Horizon)
@@ -292,9 +372,13 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   const labFloorBump = configureTexture(labFloorBumpC, false, aniso, 8, 10);
   const labFloorRough = configureTexture(labFloorRoughC, false, aniso, 8, 10);
   const labWallMap = configureTexture(labWallC, true, aniso, 4, 1);
+  const labWallBump = configureTexture(labWallBumpC, false, aniso, 4, 1);
   const cityGroundMap = configureTexture(cityC, true, aniso, 22, 22);
   const cityGroundBump = configureTexture(cityBumpC, false, aniso, 22, 22);
   const ruinMasonryMap = configureTexture(masonryC, true, aniso, 2, 2);
+  const ruinMasonryBump = configureTexture(masonryBumpC, false, aniso, 2, 2);
+  const armorBump = configureTexture(armorBumpC, false, aniso, 2, 2);
+  const fabricBump = configureTexture(fabricBumpC, false, aniso, 4, 4);
   const skyDomeMap = configureTexture(skyC, true, aniso, 1, 1);
   skyDomeMap.wrapS = THREE.ClampToEdgeWrapping;
   skyDomeMap.wrapT = THREE.ClampToEdgeWrapping;
@@ -313,9 +397,13 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     labFloorBump,
     labFloorRough,
     labWallMap,
+    labWallBump,
     cityGroundMap,
     cityGroundBump,
     ruinMasonryMap,
+    ruinMasonryBump,
+    armorBump,
+    fabricBump,
     skyDomeMap,
     steelDoorMap,
     contactShadowMap,
@@ -325,9 +413,13 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
       labFloorBump.dispose();
       labFloorRough.dispose();
       labWallMap.dispose();
+      labWallBump.dispose();
       cityGroundMap.dispose();
       cityGroundBump.dispose();
       ruinMasonryMap.dispose();
+      ruinMasonryBump.dispose();
+      armorBump.dispose();
+      fabricBump.dispose();
       skyDomeMap.dispose();
       steelDoorMap.dispose();
       contactShadowMap.dispose();
