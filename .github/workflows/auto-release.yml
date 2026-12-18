@@ -103,6 +103,40 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
+      - name: Cache Gradle dependencies & wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-v1-${{ hashFiles('package-lock.json', 'package.json') }}
+          restore-keys: |
+            gradle-android-v1-
+
+      - name: Configure Gradle Maven Central mirror (mitigate HTTP 429)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat <<'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          allprojects {
+            buildscript {
+              repositories {
+                google()
+                maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+                }
+              }
+            }
+            repositories {
+              google()
+              maven {
+                name = "GoogleMavenCentralMirror"
+                url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+              }
+            }
+          }
+          EOF
+
       - name: Install dependencies & build web bundle
         run: |
           if [ -f package-lock.json ]; then
@@ -159,16 +193,34 @@ jobs:
           cd android
           chmod +x gradlew
           mkdir -p ../release-artifacts
+
+          run_gradle_with_retry() {
+            local attempt=1
+            local max_attempts=3
+            until ./gradlew "$@" --no-daemon --max-workers=2 \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              -Dorg.gradle.internal.http.socketTimeout=60000; do
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "Gradle failed after ${max_attempts} attempts."
+                return 1
+              fi
+              local delay=$((attempt * 15))
+              echo "Gradle attempt ${attempt} failed (possible Maven rate limit). Retrying in ${delay}s..."
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          }
+
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release-keystore.jks
-            ./gradlew assembleRelease \
+            run_gradle_with_retry assembleRelease \
               -Pandroid.injected.signing.store.file="$(pwd)/app/release-keystore.jks" \
               -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
               -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
               -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
             cp app/build/outputs/apk/release/app-release.apk "../release-artifacts/TheLastEcho-${TAG}-Android.apk"
           else
-            ./gradlew assembleDebug
+            run_gradle_with_retry assembleDebug
             cp app/build/outputs/apk/debug/app-debug.apk "../release-artifacts/TheLastEcho-${TAG}-Android.apk"
           fi
 
