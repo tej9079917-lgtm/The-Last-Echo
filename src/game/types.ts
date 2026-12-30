@@ -351,6 +351,10 @@ export interface HudSnapshot {
   playerPos: { x: number; z: number; yaw: number };
   minimapEntities: MinimapEntity[];
   activeEnemyWarning: string | null;
+  lockedTarget?: { name: string; hp: number; maxHp: number; distance: number } | null;
+  noiseLevel?: number;
+  noiseLabel?: 'Silent' | 'Low' | 'Moderate' | 'Loud';
+  qualityPreset?: QualityPreset;
 }
 
 export interface SaveFileV1 {

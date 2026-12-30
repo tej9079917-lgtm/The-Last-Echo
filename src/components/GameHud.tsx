@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   WEATHER_LABELS,
   WEAPON_DEFS,
@@ -36,6 +36,8 @@ interface GameHudProps {
   onToggleMute: () => void;
   onPause: () => void;
   onTriggerInteract: () => void;
+  onToggleLockOn?: () => void;
+  onCycleQuality?: () => void;
 }
 
 const ECHO_MODES: Array<{ mode: EchoMode; keyNum: string; label: string; color: string }> = [
@@ -74,9 +76,12 @@ export const GameHud: React.FC<GameHudProps> = ({
   onToggleMute,
   onPause,
   onTriggerInteract,
+  onToggleLockOn,
+  onCycleQuality,
 }) => {
   const ghostHealthRef = useRef(hud.survival.health);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
+  const [actionBarExpanded, setActionBarExpanded] = useState(false);
 
   if (hud.survival.health >= ghostHealthRef.current) {
     ghostHealthRef.current = hud.survival.health;
@@ -569,6 +574,25 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <span className="hidden md:inline font-mono-num text-[10px] opacity-80">[O]</span>
               </button>
 
+              {onCycleQuality && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label="Cycle Graphics Preset"
+                  title="Cycle Graphics Quality (Low / Med / High)"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onCycleQuality();
+                  }}
+                  className="hidden sm:flex h-8 sm:h-9 px-2 sm:px-2.5 items-center gap-1 text-[11px] font-semibold text-[#c8d5e2] bg-[#0e1319]/85 hover:bg-[#1a222d] border border-white/12 cursor-pointer whitespace-nowrap"
+                >
+                  <span className="text-[#8fa3b7]">GFX</span>
+                  <span className="font-mono-num text-[#5eead4]">
+                    {hud.qualityPreset === 'low' ? 'Low' : hud.qualityPreset === 'medium' ? 'Med' : 'High'}
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
                 tabIndex={-1}
@@ -632,6 +656,29 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
       </div>
 
+      {/* TOP-CENTER: Active Target Lock-On Readout ([Z]) */}
+      {hud.lockedTarget && !minimalHud && (
+        <div
+          className="fixed top-4 left-1/2 -translate-x-1/2 w-56 bg-[#0a0f15]/92 border border-[#5eead4]/55 px-3 py-1.5 pointer-events-none"
+          data-testid="lock-on-hud"
+        >
+          <div className="flex items-center justify-between text-[11px] mb-1">
+            <span className="font-semibold text-[#5eead4] truncate">{hud.lockedTarget.name}</span>
+            <span className="font-mono-num text-[#c5d4e2] ml-2">
+              {hud.lockedTarget.distance.toFixed(0)}m
+            </span>
+          </div>
+          <div className="h-1.5 bg-[#1b242f]">
+            <div
+              className="h-full bg-[#e09f3e]"
+              style={{
+                width: `${Math.max(0, Math.min(100, (hud.lockedTarget.hp / Math.max(1, hud.lockedTarget.maxHp)) * 100))}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* BOTTOM-LEFT CLUSTER (Desktop) / COMPACT UPPER-LEFT STRIP (Mobile Touch Mode) */}
       <div
         className={`fixed ${
@@ -678,6 +725,40 @@ export const GameHud: React.FC<GameHudProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Stealth Acoustic Noise Signature Bar */}
+        {!minimalHud && (hud.crouching || (hud.noiseLevel ?? 0) >= 22) && (
+          <div className="mb-2" data-testid="stealth-noise-meter">
+            <div className="flex justify-between text-[10px] uppercase tracking-wider text-[#8d9fae] mb-1">
+              <span>Noise</span>
+              <span
+                className={`font-mono-num font-semibold ${
+                  (hud.noiseLevel ?? 0) >= 70
+                    ? 'text-[#ef4444]'
+                    : (hud.noiseLevel ?? 0) >= 40
+                      ? 'text-[#e09f3e]'
+                      : 'text-[#5eead4]'
+                }`}
+              >
+                {hud.noiseLabel ?? 'Silent'}
+              </span>
+            </div>
+            <div className="h-1 bg-[#1c232c]">
+              <div
+                className="h-full transition-all duration-150"
+                style={{
+                  width: `${Math.max(2, Math.min(100, hud.noiseLevel ?? 0))}%`,
+                  backgroundColor:
+                    (hud.noiseLevel ?? 0) >= 70
+                      ? '#ef4444'
+                      : (hud.noiseLevel ?? 0) >= 40
+                        ? '#e09f3e'
+                        : '#5eead4',
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {!minimalHud && (
           <div className={touchControlsActive ? 'hidden md:block' : ''}>
@@ -864,7 +945,7 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
       </div>
 
-      {/* BOTTOM-RIGHT CLUSTER: Windows Custom Quick-Action Buttons */}
+      {/* BOTTOM-RIGHT CLUSTER: Collapsible Windows Quick-Action Buttons */}
       {showWindowsActionBar && !minimalHud && (
         <div className="hidden md:flex fixed bottom-5 right-6 flex-col items-end gap-1.5 pointer-events-auto">
           <div className="flex items-center gap-3">
@@ -879,149 +960,227 @@ export const GameHud: React.FC<GameHudProps> = ({
               </span>
             )}
           </div>
-          <div className="grid grid-cols-5 gap-1 bg-[#0c1016]/88 border border-white/12 p-1.5">
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onTriggerAttack();
-              }}
-              className="px-2 py-1.5 bg-[#1b2430] hover:bg-[#263242] border border-[#e09f3e]/50 text-[#f3f7fb] text-[11px] font-semibold cursor-pointer flex flex-col items-center min-w-[52px]"
-            >
-              <span>Attack</span>
-              <span className="font-mono-num text-[10px] text-[#e09f3e]">[{formatKeyCode(keyBindings.attack)}]</span>
-            </button>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onTriggerHeavyAttack();
-              }}
-              className="px-2 py-1.5 bg-[#201c16] hover:bg-[#2d251b] border border-[#e09f3e]/45 text-[#fde68a] text-[11px] font-semibold cursor-pointer flex flex-col items-center min-w-[52px]"
-            >
-              <span>Heavy</span>
-              <span className="font-mono-num text-[10px] text-[#e09f3e]">[{formatKeyCode(keyBindings.heavyAttack)}]</span>
-            </button>
+          {!actionBarExpanded ? (
+            <div className="flex items-center gap-1 bg-[#0c1016]/88 border border-white/12 p-1">
+              {onToggleLockOn && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onToggleLockOn();
+                  }}
+                  className={`px-2.5 py-1.5 border text-[11px] font-semibold cursor-pointer flex items-center gap-1.5 ${
+                    hud.lockedTarget
+                      ? 'bg-[#12303c] border-[#5eead4] text-[#5eead4]'
+                      : 'bg-[#141c25] hover:bg-[#1e2936] border-white/12 text-[#dde6ef]'
+                  }`}
+                >
+                  <span>Lock</span>
+                  <span className="font-mono-num text-[10px] opacity-80">[Z]</span>
+                </button>
+              )}
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onTriggerAttack();
+                }}
+                className="px-2.5 py-1.5 bg-[#1b2430] hover:bg-[#263242] border border-[#e09f3e]/50 text-[#f3f7fb] text-[11px] font-semibold cursor-pointer flex items-center gap-1.5"
+              >
+                <span>Attack</span>
+                <span className="font-mono-num text-[10px] text-[#e09f3e]">[{formatKeyCode(keyBindings.attack)}]</span>
+              </button>
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onTriggerBlockParry();
+                }}
+                className={`px-2.5 py-1.5 border text-[11px] font-semibold cursor-pointer flex items-center gap-1.5 ${
+                  hud.blocking
+                    ? 'bg-[#12303c] border-[#5eead4] text-[#5eead4]'
+                    : 'bg-[#141c25] hover:bg-[#1e2936] border-[#5eead4]/40 text-[#d4f5ee]'
+                }`}
+              >
+                <span>Parry</span>
+                <span className="font-mono-num text-[10px] text-[#5eead4]">[{formatKeyCode(keyBindings.blockParry)}]</span>
+              </button>
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label="Expand Windows Action Bar"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  setActionBarExpanded(true);
+                }}
+                className="px-2.5 py-1.5 bg-[#111922] hover:bg-[#1d2836] border border-[#5eead4]/35 text-[#5eead4] text-[11px] font-semibold cursor-pointer"
+              >
+                More +
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-col items-end gap-1">
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label="Collapse Windows Action Bar"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  setActionBarExpanded(false);
+                }}
+                className="px-2.5 py-0.5 bg-[#0c1016]/90 hover:bg-[#1a222d] border border-white/14 text-[10px] font-semibold text-[#9fb1c4] hover:text-white cursor-pointer"
+              >
+                Compact −
+              </button>
+              <div className="grid grid-cols-5 gap-1 bg-[#0c1016]/90 border border-white/12 p-1.5">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onTriggerAttack();
+                  }}
+                  className="px-2 py-1.5 bg-[#1b2430] hover:bg-[#263242] border border-[#e09f3e]/50 text-[#f3f7fb] text-[11px] font-semibold cursor-pointer flex flex-col items-center min-w-[52px]"
+                >
+                  <span>Attack</span>
+                  <span className="font-mono-num text-[10px] text-[#e09f3e]">[{formatKeyCode(keyBindings.attack)}]</span>
+                </button>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onTriggerBlockParry();
-              }}
-              className={`px-2 py-1.5 border text-[11px] font-semibold cursor-pointer flex flex-col items-center min-w-[52px] ${
-                hud.blocking
-                  ? 'bg-[#12303c] border-[#5eead4] text-[#5eead4]'
-                  : 'bg-[#141c25] hover:bg-[#1e2936] border-[#5eead4]/40 text-[#d4f5ee]'
-              }`}
-            >
-              <span>Parry</span>
-              <span className="font-mono-num text-[10px] text-[#5eead4]">[{formatKeyCode(keyBindings.blockParry)}]</span>
-            </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onTriggerHeavyAttack();
+                  }}
+                  className="px-2 py-1.5 bg-[#201c16] hover:bg-[#2d251b] border border-[#e09f3e]/45 text-[#fde68a] text-[11px] font-semibold cursor-pointer flex flex-col items-center min-w-[52px]"
+                >
+                  <span>Heavy</span>
+                  <span className="font-mono-num text-[10px] text-[#e09f3e]">[{formatKeyCode(keyBindings.heavyAttack)}]</span>
+                </button>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onTriggerJump();
-              }}
-              className="px-2 py-1.5 bg-[#141c25] hover:bg-[#1e2936] border border-white/12 text-[#dde6ef] text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px]"
-            >
-              <span>Jump</span>
-              <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.jump)}]</span>
-            </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onTriggerBlockParry();
+                  }}
+                  className={`px-2 py-1.5 border text-[11px] font-semibold cursor-pointer flex flex-col items-center min-w-[52px] ${
+                    hud.blocking
+                      ? 'bg-[#12303c] border-[#5eead4] text-[#5eead4]'
+                      : 'bg-[#141c25] hover:bg-[#1e2936] border-[#5eead4]/40 text-[#d4f5ee]'
+                  }`}
+                >
+                  <span>Parry</span>
+                  <span className="font-mono-num text-[10px] text-[#5eead4]">[{formatKeyCode(keyBindings.blockParry)}]</span>
+                </button>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onTriggerDash();
-              }}
-              className={`px-2 py-1.5 border text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px] ${
-                hud.dashReady
-                  ? 'bg-[#141c25] hover:bg-[#1e2936] border-white/12 text-[#dde6ef]'
-                  : 'bg-[#0e1319] border-white/5 text-[#5b6b7a]'
-              }`}
-            >
-              <span>Dash</span>
-              <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.dash)}]</span>
-            </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onTriggerJump();
+                  }}
+                  className="px-2 py-1.5 bg-[#141c25] hover:bg-[#1e2936] border border-white/12 text-[#dde6ef] text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px]"
+                >
+                  <span>Jump</span>
+                  <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.jump)}]</span>
+                </button>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onCycleWeapon();
-              }}
-              className="px-2 py-1.5 bg-[#141c25] hover:bg-[#1e2936] border border-white/12 text-[#dde6ef] text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px]"
-            >
-              <span>Weapon</span>
-              <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.weaponNext)}]</span>
-            </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onTriggerDash();
+                  }}
+                  className={`px-2 py-1.5 border text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px] ${
+                    hud.dashReady
+                      ? 'bg-[#141c25] hover:bg-[#1e2936] border-white/12 text-[#dde6ef]'
+                      : 'bg-[#0e1319] border-white/5 text-[#5b6b7a]'
+                  }`}
+                >
+                  <span>Dash</span>
+                  <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.dash)}]</span>
+                </button>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onToggleFlashlight();
-              }}
-              className={`px-2 py-1.5 border text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px] ${
-                hud.flashlightOn
-                  ? 'bg-[#1a2b34] border-[#5eead4]/60 text-[#5eead4]'
-                  : 'bg-[#141c25] hover:bg-[#1e2936] border-white/12 text-[#dde6ef]'
-              }`}
-            >
-              <span>Light</span>
-              <span className="font-mono-num text-[10px] opacity-80">[{formatKeyCode(keyBindings.flashlight)}]</span>
-            </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onCycleWeapon();
+                  }}
+                  className="px-2 py-1.5 bg-[#141c25] hover:bg-[#1e2936] border border-white/12 text-[#dde6ef] text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px]"
+                >
+                  <span>Weapon</span>
+                  <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.weaponNext)}]</span>
+                </button>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onQuickHeal();
-              }}
-              className="px-2 py-1.5 bg-[#141c25] hover:bg-[#1e2936] border border-white/12 text-[#dde6ef] text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px]"
-            >
-              <span>Heal ({medkitCount})</span>
-              <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.quickHeal)}]</span>
-            </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onToggleFlashlight();
+                  }}
+                  className={`px-2 py-1.5 border text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px] ${
+                    hud.flashlightOn
+                      ? 'bg-[#1a2b34] border-[#5eead4]/60 text-[#5eead4]'
+                      : 'bg-[#141c25] hover:bg-[#1e2936] border-white/12 text-[#dde6ef]'
+                  }`}
+                >
+                  <span>Light</span>
+                  <span className="font-mono-num text-[10px] opacity-80">[{formatKeyCode(keyBindings.flashlight)}]</span>
+                </button>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onThrowDecoy();
-              }}
-              className="px-2 py-1.5 bg-[#141c25] hover:bg-[#1e2936] border border-white/12 text-[#dde6ef] text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px]"
-            >
-              <span>Decoy ({decoyCount})</span>
-              <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.throwDecoy)}]</span>
-            </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onQuickHeal();
+                  }}
+                  className="px-2 py-1.5 bg-[#141c25] hover:bg-[#1e2936] border border-white/12 text-[#dde6ef] text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px]"
+                >
+                  <span>Heal ({medkitCount})</span>
+                  <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.quickHeal)}]</span>
+                </button>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onOpenKeybinds();
-              }}
-              className="px-2 py-1.5 bg-[#111922] hover:bg-[#1d2836] border border-[#5eead4]/35 text-[#5eead4] text-[11px] font-semibold cursor-pointer flex flex-col items-center min-w-[52px]"
-            >
-              <span>Keys</span>
-              <span className="text-[10px] opacity-80">Edit</span>
-            </button>
-          </div>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onThrowDecoy();
+                  }}
+                  className="px-2 py-1.5 bg-[#141c25] hover:bg-[#1e2936] border border-white/12 text-[#dde6ef] text-[11px] font-medium cursor-pointer flex flex-col items-center min-w-[52px]"
+                >
+                  <span>Decoy ({decoyCount})</span>
+                  <span className="font-mono-num text-[10px] text-[#9fb1c4]">[{formatKeyCode(keyBindings.throwDecoy)}]</span>
+                </button>
+
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onOpenKeybinds();
+                  }}
+                  className="px-2 py-1.5 bg-[#111922] hover:bg-[#1d2836] border border-[#5eead4]/35 text-[#5eead4] text-[11px] font-semibold cursor-pointer flex flex-col items-center min-w-[52px]"
+                >
+                  <span>Keys</span>
+                  <span className="text-[10px] opacity-80">Edit</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

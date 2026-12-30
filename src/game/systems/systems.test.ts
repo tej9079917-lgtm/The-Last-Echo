@@ -44,6 +44,13 @@ import {
   stepPhotoCamera,
 } from './PhotoMode';
 import {
+  computeGraphicsProfile,
+  computeLockOnYaw,
+  computeStealthNoiseLevel,
+  findLockOnTarget,
+  nextQualityPreset,
+} from './CombatFeel';
+import {
   applyPastMemoryAlteration,
   evaluateStealthStatus,
   getEchoAlterationEntries,
@@ -842,6 +849,68 @@ test('PhotoMode supports orbit rotation, free-cam fly tether limits, DoF calibra
   assert.match(cyanFilter, /hue-rotate/);
   assert.match(cyanFilter, /brightness/);
 });
+
+test('CombatFeel calibrates graphics presets, selects/cycles Lock-On targets, and computes masked stealth noise', () => {
+  // Graphics profiles scale resolution, shadows, rim lighting, and fog cleanly
+  const low = computeGraphicsProfile('low', false);
+  const med = computeGraphicsProfile('medium', false);
+  const high = computeGraphicsProfile('high', false);
+  const sw = computeGraphicsProfile('high', true);
+  assert.equal(low.shadowsEnabled, false);
+  assert.equal(high.shadowsEnabled, true);
+  assert.ok(high.rimLightIntensity > med.rimLightIntensity && med.rimLightIntensity > low.rimLightIntensity);
+  assert.equal(sw.shadowsEnabled, false);
+  assert.equal(sw.pixelRatioMax, 1);
+  assert.equal(nextQualityPreset('low'), 'medium');
+  assert.equal(nextQualityPreset('medium'), 'high');
+  assert.equal(nextQualityPreset('high'), 'low');
+
+  // Lock-On chooses aligned living enemy in front of player and cycles to alternate target
+  const candidates = [
+    { id: 'dead', x: 0, z: -4, hp: 0, maxHp: 60, name: 'Defeated Stalker' },
+    { id: 'front', x: 0, z: -8, hp: 50, maxHp: 60, name: 'Stalker Alpha' },
+    { id: 'flank', x: 4, z: -9, hp: 40, maxHp: 60, name: 'Watcher Beta' },
+    { id: 'far', x: 0, z: -40, hp: 60, maxHp: 60, name: 'Distant Hollow' },
+  ];
+  const first = findLockOnTarget(0, 0, 0, candidates, 24);
+  assert.equal(first?.id, 'front');
+  const next = findLockOnTarget(0, 0, 0, candidates, 24, first?.id);
+  assert.equal(next?.id, 'flank');
+  assert.ok(Math.abs(computeLockOnYaw(0, 0, 0, -10)) < 1e-4);
+
+  // Stealth noise meter distinguishes crouched stealth from sprint and applies rain masking
+  const crouchIdle = computeStealthNoiseLevel({
+    moving: false,
+    sprinting: false,
+    crouching: true,
+    flashlightOn: false,
+    echoMode: 'off',
+    weather: 'clear_dusk',
+    recentActionNoise: 0,
+  });
+  const sprintClear = computeStealthNoiseLevel({
+    moving: true,
+    sprinting: true,
+    crouching: false,
+    flashlightOn: true,
+    echoMode: 'trace',
+    weather: 'clear_dusk',
+    recentActionNoise: 0,
+  });
+  const sprintStorm = computeStealthNoiseLevel({
+    moving: true,
+    sprinting: true,
+    crouching: false,
+    flashlightOn: true,
+    echoMode: 'trace',
+    weather: 'thunderstorm',
+    recentActionNoise: 0,
+  });
+  assert.equal(crouchIdle.label, 'Silent');
+  assert.equal(sprintClear.label, 'Loud');
+  assert.ok(sprintStorm.level < sprintClear.level, 'Thunderstorm should mask player movement noise');
+});
+
 
 
 

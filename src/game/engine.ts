@@ -70,6 +70,13 @@ import {
 import { PhysicsWorld } from './systems/PhysicsWorld';
 import { solveBotLocomotion, solveHumanLocomotion } from './systems/LocomotionSolver';
 import {
+  computeGraphicsProfile,
+  computeLockOnYaw,
+  computeStealthNoiseLevel,
+  findLockOnTarget,
+  nextQualityPreset,
+} from './systems/CombatFeel';
+import {
   PHOTO_FILTER_PRESETS,
   buildCompositeCssFilter,
   clampPhotoSettings,
@@ -203,6 +210,12 @@ export class LastEchoEngine {
   private stealthStatus: StealthStatus = 'exposed';
   private activeSafePointName: string | null = null;
   private nearestThreat: NearestThreatHud | null = null;
+  private lockedEnemyId: string | null = null;
+  private lockOnReticle: THREE.Mesh;
+  private recentNoiseBurst = 0;
+  private currentNoiseLevel = 0;
+  private currentNoiseLabel: 'Silent' | 'Low' | 'Moderate' | 'Loud' = 'Silent';
+  private fogDensityScale = 1.0;
 
   // Physics, kinematics, combat parry/block, dash, Echo Projection & visual FX
   private playerVy = 0;
@@ -487,6 +500,21 @@ export class LastEchoEngine {
     this.echoShockwaveRing.visible = false;
     this.scene.add(this.echoShockwaveRing);
 
+    // Diegetic 3D Target Lock-On Reticle Ring ([Z])
+    this.lockOnReticle = new THREE.Mesh(
+      new THREE.RingGeometry(0.42, 0.52, 4),
+      new THREE.MeshBasicMaterial({
+        color: 0x5eead4,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+        depthTest: false,
+      }),
+    );
+    this.lockOnReticle.visible = false;
+    this.lockOnReticle.renderOrder = 20;
+    this.scene.add(this.lockOnReticle);
+
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
@@ -543,19 +571,86 @@ export class LastEchoEngine {
   }
 
   private applyQualityPreset(preset: GameSettings['quality']): void {
+    const profile = computeGraphicsProfile(preset, this.isSoftwareGl);
+    this.fogDensityScale = profile.fogDensityScale;
+    this.heroRimLight.intensity = profile.rimLightIntensity;
+    if (this.phase !== 'photo') {
+      this.renderer.toneMappingExposure = profile.exposureBase;
+    }
     if (this.isSoftwareGl) {
       this.renderer.setPixelRatio(1);
       this.renderer.shadowMap.enabled = false;
       return;
     }
-    const baseDpr =
-      preset === 'low'
-        ? 1
-        : preset === 'medium'
-          ? Math.min(window.devicePixelRatio, 1.35)
-          : Math.min(window.devicePixelRatio, 2);
+    const baseDpr = Math.min(window.devicePixelRatio, profile.pixelRatioMax);
     this.renderer.setPixelRatio(Math.max(0.85, baseDpr * this.adaptiveDprFactor));
-    this.renderer.shadowMap.enabled = preset !== 'low';
+    this.renderer.shadowMap.enabled = profile.shadowsEnabled;
+  }
+
+  public cycleQualityPreset(): void {
+    const nextPreset = nextQualityPreset(this.settings.quality);
+    this.settings = { ...this.settings, quality: nextPreset };
+    this.applyQualityPreset(nextPreset);
+    const profile = computeGraphicsProfile(nextPreset, this.isSoftwareGl);
+    this.showSubtitle('Graphics', `Visual preset switched to ${profile.label}.`, 'system', 2.2);
+    this.emitHud();
+  }
+
+  public toggleLockOn(): void {
+    if (this.phase !== 'playing' || this.modalOpen) return;
+    const candidates = this.world.enemies.map((e) => ({
+      id: e.id,
+      x: e.x,
+      z: e.z,
+      hp: e.hp,
+      maxHp: e.maxHp,
+      name: ENEMY_ARCHETYPES[e.kind].name,
+    }));
+    if (this.lockedEnemyId) {
+      const alternate = findLockOnTarget(
+        this.player.x,
+        this.player.z,
+        this.player.yaw,
+        candidates,
+        24,
+        this.lockedEnemyId,
+      );
+      if (alternate && alternate.id !== this.lockedEnemyId) {
+        this.lockedEnemyId = alternate.id;
+      } else {
+        this.lockedEnemyId = null;
+      }
+    } else {
+      const found = findLockOnTarget(
+        this.player.x,
+        this.player.z,
+        this.player.yaw,
+        candidates,
+        24,
+      );
+      this.lockedEnemyId = found ? found.id : null;
+    }
+    this.emitHud();
+  }
+
+  private getLockedEnemyHud(): HudSnapshot['lockedTarget'] {
+    if (!this.lockedEnemyId) return null;
+    const enemy = this.world.enemies.find((e) => e.id === this.lockedEnemyId);
+    if (!enemy || enemy.state === 'ko' || enemy.hp <= 0) {
+      this.lockedEnemyId = null;
+      return null;
+    }
+    const distance = Math.hypot(enemy.x - this.player.x, enemy.z - this.player.z);
+    if (distance > 26) {
+      this.lockedEnemyId = null;
+      return null;
+    }
+    return {
+      name: ENEMY_ARCHETYPES[enemy.kind].name,
+      hp: Math.max(0, Math.round(enemy.hp)),
+      maxHp: enemy.maxHp,
+      distance,
+    };
   }
 
   private triggerHaptic(ms: number): void {
@@ -1111,6 +1206,7 @@ export class LastEchoEngine {
       const idx = this.soundEvents.findIndex((ev) => ev.kind === kind);
       if (idx >= 0) this.soundEvents.splice(idx, 1);
     }
+    this.recentNoiseBurst = Math.max(this.recentNoiseBurst, Math.min(100, Math.round(loudness * 72)));
     this.soundEvents.push({
       id: `snd_${++this.soundEventSeq}`,
       kind,
@@ -1705,7 +1801,7 @@ export class LastEchoEngine {
   public speakStoryLogById(logId: string): void {
     const logDef = STORY_LOGS.find((l) => l.id === logId);
     if (!logDef) return;
-    this.audio.unlock();
+    this.audio.unlock(true);
     this.audio.speakStoryLog(`${logDef.title}. ${logDef.author}. ${logDef.body}`, true);
   }
 
@@ -2768,6 +2864,8 @@ export class LastEchoEngine {
       this.toggleFlashlight();
     } else if (code === kb.quickHeal && !alreadyHeld) {
       this.triggerQuickHeal();
+    } else if (code === 'KeyZ' && !alreadyHeld) {
+      this.toggleLockOn();
     }
   };
 
@@ -2803,7 +2901,7 @@ export class LastEchoEngine {
       return;
     }
     if (this.phase !== 'playing' || this.modalOpen) return;
-    this.audio.unlock();
+    this.audio.unlock(true);
 
     if (e.button === 0) {
       if (!this.pointerLocked && !this.settings.touchControls) {
@@ -2888,6 +2986,13 @@ export class LastEchoEngine {
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
     dom.addEventListener('contextmenu', this.onContextMenu);
+
+    const onFirstUserGesture = () => {
+      this.audio.unlock(true);
+    };
+    window.addEventListener('pointerdown', onFirstUserGesture, { once: true, passive: true });
+    window.addEventListener('keydown', onFirstUserGesture, { once: true, passive: true });
+    window.addEventListener('touchstart', onFirstUserGesture, { once: true, passive: true });
   }
 
   // =========================================================================
@@ -4345,7 +4450,45 @@ export class LastEchoEngine {
             : this.weather === 'overcast_mist' || isStorm
               ? 0.021
               : 0.0155;
-      this.scene.fog.density += (targetDensity - this.scene.fog.density) * Math.min(1, dt * 3.5);
+      this.scene.fog.density +=
+        (targetDensity * this.fogDensityScale - this.scene.fog.density) * Math.min(1, dt * 3.5);
+    }
+
+    // Decay burst sound signature and compute live stealth noise level
+    this.recentNoiseBurst = Math.max(0, this.recentNoiseBurst - dt * 32);
+    const speedHoriz = Math.hypot(this.moveVelX, this.moveVelZ);
+    const noise = computeStealthNoiseLevel({
+      moving: speedHoriz > 0.35,
+      sprinting: speedHoriz > 6.3,
+      crouching: this.player.crouching,
+      flashlightOn: this.player.flashlightOn,
+      echoMode: this.player.echoMode,
+      weather: this.weather,
+      recentActionNoise: this.recentNoiseBurst,
+    });
+    this.currentNoiseLevel = noise.level;
+    this.currentNoiseLabel = noise.label;
+
+    // Smooth Target Lock-On camera assist & diegetic 3D reticle animation
+    if (this.lockedEnemyId && this.phase === 'playing') {
+      const target = this.world.enemies.find((e) => e.id === this.lockedEnemyId);
+      if (!target || target.state === 'ko' || target.hp <= 0 || Math.hypot(target.x - this.player.x, target.z - this.player.z) > 26) {
+        this.lockedEnemyId = null;
+        this.lockOnReticle.visible = false;
+      } else {
+        const desiredYaw = computeLockOnYaw(this.player.x, this.player.z, target.x, target.z);
+        const yawDiff = Math.atan2(
+          Math.sin(desiredYaw - this.player.yaw),
+          Math.cos(desiredYaw - this.player.yaw),
+        );
+        this.player.yaw += yawDiff * Math.min(1, dt * 8.5);
+        this.lockOnReticle.visible = true;
+        this.lockOnReticle.position.set(target.x, target.y + 1.35, target.z);
+        this.lockOnReticle.lookAt(this.camera.position);
+        this.lockOnReticle.rotateZ(this.elapsedSeconds * 2.2);
+      }
+    } else {
+      this.lockOnReticle.visible = false;
     }
 
     // Lightning flash boosts sky key light momentarily during Thunderstorm
@@ -4633,6 +4776,10 @@ export class LastEchoEngine {
       bossStatus: this.getBossHudStatus(),
       companionStatus: this.getCompanionHudStatus(),
       worldEventBanner: this.worldEventBanner,
+      lockedTarget: this.getLockedEnemyHud(),
+      noiseLevel: this.currentNoiseLevel,
+      noiseLabel: this.currentNoiseLabel,
+      qualityPreset: this.settings.quality,
     });
   }
 
@@ -4655,9 +4802,11 @@ export class LastEchoEngine {
     dom.removeEventListener('wheel', this.onWheel);
     dom.removeEventListener('contextmenu', this.onContextMenu);
 
-    this.scene.remove(this.flashlight, this.flashlightTarget, this.muzzleLight, this.echoShockwaveRing);
+    this.scene.remove(this.flashlight, this.flashlightTarget, this.muzzleLight, this.echoShockwaveRing, this.lockOnReticle);
     this.echoShockwaveRing.geometry.dispose();
     (this.echoShockwaveRing.material as THREE.Material).dispose();
+    this.lockOnReticle.geometry.dispose();
+    (this.lockOnReticle.material as THREE.Material).dispose();
 
     this.audio.dispose();
     this.world.dispose();

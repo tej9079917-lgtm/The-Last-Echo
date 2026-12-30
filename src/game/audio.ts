@@ -13,10 +13,17 @@ export class EchoAudioEngine {
   private windFilter: BiquadFilterNode | null = null;
   private muted = false;
   private started = false;
+  private hasUserGesture = false;
   private heartbeatTimer = 0;
   private tensionPulseTimer = 0;
 
-  public unlock(): void {
+  public unlock(fromUserGesture = false): void {
+    if (fromUserGesture) {
+      this.hasUserGesture = true;
+    }
+    if (!this.hasUserGesture) {
+      return;
+    }
     if (this.started) {
       if (this.ctx && this.ctx.state === 'suspended') {
         void this.ctx.resume();

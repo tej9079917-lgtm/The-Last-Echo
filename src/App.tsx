@@ -331,6 +331,12 @@ export default function App() {
               engineRef.current?.pauseGame();
             }}
             onTriggerInteract={() => engineRef.current?.triggerInteract()}
+            onToggleLockOn={() => engineRef.current?.toggleLockOn()}
+            onCycleQuality={() => {
+              const order: Array<typeof settings.quality> = ['low', 'medium', 'high'];
+              const nextQ = order[(order.indexOf(settings.quality) + 1) % order.length];
+              handleSettingsChange({ ...settings, quality: nextQ });
+            }}
           />
 
           {settings.touchControls && activeModal === null && (

@@ -270,10 +270,10 @@ export function createExplorerModel(
   warriorSash.rotation.z = 0.56;
   torso.add(warriorSash);
 
-  // Sculpted forged pauldrons capping both shoulders
+  // Sculpted forged pauldrons capping both shoulders with bronze rivets
   for (const side of [-1, 1]) {
     const pauldron = new THREE.Mesh(
-      new THREE.SphereGeometry(0.125, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.58),
+      new THREE.SphereGeometry(0.125, 14, 12, 0, Math.PI * 2, 0, Math.PI * 0.58),
       forgedArmorMat,
     );
     pauldron.position.set(side * 0.255, 0.455, 0.01);
@@ -281,12 +281,39 @@ export function createExplorerModel(
     pauldron.castShadow = true;
     torso.add(pauldron);
 
-    const trim = new THREE.Mesh(new THREE.TorusGeometry(0.112, 0.014, 8, 16), bronzeTrimMat);
+    const trim = new THREE.Mesh(new THREE.TorusGeometry(0.112, 0.014, 8, 18), bronzeTrimMat);
     trim.position.set(side * 0.255, 0.425, 0.01);
     trim.rotation.x = Math.PI / 2;
     trim.rotation.y = -side * 0.42;
     torso.add(trim);
+
+    const rivet = new THREE.Mesh(new THREE.SphereGeometry(0.014, 8, 8), bronzeTrimMat);
+    rivet.position.set(side * 0.305, 0.468, -0.02);
+    torso.add(rivet);
   }
+
+  // Sculpted armored gorget guard protecting collarbone & neck seam
+  const gorget = new THREE.Mesh(
+    new THREE.TorusGeometry(0.135, 0.022, 8, 18),
+    forgedArmorMat,
+  );
+  gorget.rotation.x = Math.PI / 2;
+  gorget.position.set(0, 0.47, -0.01);
+  torso.add(gorget);
+
+  // Subtle cyan Echo telemetry beacon mounted on left shoulder strap
+  const shoulderBeacon = new THREE.Mesh(
+    new THREE.BoxGeometry(0.042, 0.068, 0.032),
+    new THREE.MeshStandardMaterial({
+      color: 0x5eead4,
+      emissive: 0x5eead4,
+      emissiveIntensity: 1.4,
+      roughness: 0.22,
+      metalness: 0.4,
+    }),
+  );
+  shoulderBeacon.position.set(-0.185, 0.495, 0.115);
+  torso.add(shoulderBeacon);
 
   // Jacket collar & explorer scarf
   const collar = new THREE.Mesh(
@@ -297,12 +324,29 @@ export function createExplorerModel(
   collar.position.set(0, 0.5, -0.01);
   torso.add(collar);
 
-  // Sculpted Expedition Backpack with shoulder straps, bedroll, and metal clasp
-  const packBody = new THREE.Mesh(new THREE.CapsuleGeometry(0.15, 0.24, 8, 12), packMat);
+  // Sculpted Expedition Backpack with shoulder straps, bedroll, dorsal Echo cell, and metal clasp
+  const packBody = new THREE.Mesh(new THREE.CapsuleGeometry(0.15, 0.24, 10, 14), packMat);
   packBody.scale.set(1.15, 1.0, 0.65);
   packBody.position.set(0, 0.31, 0.21);
   packBody.castShadow = true;
   torso.add(packBody);
+
+  const packCellHousing = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.14, 0.055), darkMetalMat);
+  packCellHousing.position.set(0, 0.255, 0.29);
+  torso.add(packCellHousing);
+
+  const packCellGlow = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.018, 0.018, 0.11, 10),
+    new THREE.MeshStandardMaterial({
+      color: 0x5eead4,
+      emissive: 0x5eead4,
+      emissiveIntensity: 1.15,
+      roughness: 0.25,
+    }),
+  );
+  packCellGlow.rotation.z = Math.PI / 2;
+  packCellGlow.position.set(0, 0.255, 0.322);
+  torso.add(packCellGlow);
 
   const bedroll = new THREE.Mesh(
     new THREE.CylinderGeometry(0.062, 0.062, 0.36, 12),
@@ -313,7 +357,7 @@ export function createExplorerModel(
   torso.add(bedroll);
 
   const packLatch = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.05, 0.04), bronzeTrimMat);
-  packLatch.position.set(0, 0.34, 0.31);
+  packLatch.position.set(0, 0.36, 0.31);
   torso.add(packLatch);
 
   // Subtle amber beacon strip on backpack so Subject 07 reads clearly in dark corridors
@@ -322,11 +366,11 @@ export function createExplorerModel(
     new THREE.MeshStandardMaterial({
       color: 0xe09f3e,
       emissive: 0xe09f3e,
-      emissiveIntensity: 0.9,
+      emissiveIntensity: 0.95,
       roughness: 0.3,
     }),
   );
-  packStrip.position.set(0, 0.18, 0.305);
+  packStrip.position.set(0, 0.165, 0.305);
   torso.add(packStrip);
 
   // Articulated Neck & Anatomically Sculpted Head
